@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { CACHE } from "./bridge.ts";
 import { claudeDir } from "./claude.ts";
 import { readPrefs, savePrefs } from "./prefs.ts";
-import { HOME, VixError, fail } from "./util.ts";
+import { HOME, VixError, fail, sleep } from "./util.ts";
 
 export const USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 export const DEFAULT_LIMIT = 96;
@@ -191,5 +191,66 @@ export async function usageGate(maxAgeMs = 240_000): Promise<{ line: string; mis
     };
   } catch {
     return { line: "usage=?", missing: [] };
+  }
+}
+
+// ── Waiting ───────────────────────────────────────────────────────────────────────────────────────────────────────────────
+export type WaitOptions = {
+  limit: number;
+  /** How often the usage is read while it is unknown, or when the limit gave no reset time. */
+  everyMs: number;
+  /** Reset times known already (claude's own message, "…|<epoch>"): once they have passed, an unknown usage counts as reset. */
+  seed?: number[];
+  read?: () => Promise<Usage & { stale?: string }>;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  /** Looked at every second: true ends the wait (it returns null). */
+  stopped?: () => boolean;
+  /** The "waiting: …" line, said once. */
+  say?: (line: string) => void;
+};
+
+/**
+ * Sleep until the 5-hour session and the week are below the limit (vixtab usage wait; the supervisor of a headless run that
+ * stopped at the limit). Without a reading after the reset time, assume it reset. Returns the line that says so, or null when
+ * `stopped`.
+ */
+export async function waitBelowLimit(o: WaitOptions): Promise<string | null> {
+  const now = o.now ?? Date.now, nap = o.sleep ?? sleep, read = o.read ?? (() => readUsage({ maxAgeMs: 0 }));
+  const { limit, everyMs: every } = o;
+  let until = 0, told = false;
+  let waitingFor: Limit[] = (o.seed ?? []).map((t) => ({ kind: "session", label: "the usage limit claude reported", percent: 100, resetsAt: t }));
+  while (true) {
+    if (o.stopped?.()) return null;
+    // Sleep in short steps: one long timer can fire late after the machine slept.
+    if (now() < until) {
+      await nap(Math.min(o.stopped ? 1000 : every, until - now()));
+      continue;
+    }
+    let u: Usage | null = null, why = "";
+    try {
+      const r = await read();
+      // A reading from before the reset says nothing about now.
+      if (r.stale) why = r.stale;
+      else u = r;
+    } catch (e) {
+      if (!(e instanceof VixError)) throw e;
+      why = e.message;
+    }
+    if (!u) {
+      // Unknown now (an idle machine lets the access token expire), but every limit we waited for has reset by now.
+      if (waitingFor.length && waitingFor.every((l) => l.resetsAt && l.resetsAt <= now()))
+        return `below the limit: ${waitingFor.map((l) => `${l.label} reset at ${localTime(l.resetsAt!)}`).join(", ")} (usage unknown now: ${why})`;
+      until = now() + every;
+      continue;
+    }
+    const over = overLimit(u, limit);
+    if (!over.length) return `below the limit (${limit} %): ${shortLine(u)} — ${localTime(now())}`;
+    waitingFor = over;
+    const reset = Math.max(...over.map((l) => l.resetsAt ?? 0));
+    // A minute after the reset, so the new window has started; no reset time ⇒ read again after `every`.
+    until = reset > now() ? reset + 60_000 : now() + every;
+    if (!told) o.say?.(`waiting: ${over.map((l) => overLine(l, limit)).join("; ")} — next reading in ${inTime(until - now())}`);
+    told = true;
   }
 }

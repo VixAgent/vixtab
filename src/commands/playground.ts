@@ -142,14 +142,17 @@ function vt(args: string[], cwd: string, env: Record<string, string> = {}): Out 
   const r = run([...self, ...args], cwd, { ...process.env, ...env });
   return { code: r.code, out: (r.out + r.err).trim() };
 }
-async function vtAsync(args: string[], cwd: string): Promise<Out> {
-  const p = Bun.spawn([...self, ...args], { cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+async function vtAsync(args: string[], cwd: string, env: Record<string, string> = {}): Promise<Out> {
+  const p = Bun.spawn([...self, ...args], { cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", env: { ...process.env, ...env } });
   const [o, e] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
   return { code: await p.exited, out: (o + e).trim() };
 }
 const indent = (s: string) => s.split("\n").map((l) => "    " + l).join("\n");
 
 export async function demoBoard(dir: string | undefined, keep: boolean): Promise<boolean> {
+  // The demo's merges start their tests at once: the machine's heavy slots are shared by every project, and real heavy runs
+  // (or a busy CPU) would make the demo wait. `playground demo heavy` shows the slots.
+  process.env.VIXTAB_MERGE_HEAVY = "0";
   const root = dir ? norm(resolve(dir)) : norm(mkdtempSync(join(tmpdir(), "vixtab-demo-")));
   if (dir && existsSync(root)) rmSync(root, { recursive: true, force: true });
   const P = createPlayground(root, true);
@@ -283,7 +286,7 @@ export async function demoBoard(dir: string | undefined, keep: boolean): Promise
     answer("T-005", "Vegetable stock, as answered. Tests: vixtab playground check (green).");
     const early = vt(["ticket", "done", "T-005"], P);
     show(early);
-    expect("done refuses while the code change is not merged (done never pushes untested code)", early.code === 2 && /not merged yet/.test(early.out), early.out);
+    expect("done refuses while the code change is not merged (done never pushes untested code)", early.code === 2 && /T-005 is not merged: /.test(early.out), early.out);
     const m5 = vt(["ticket", "merge", "T-005"], P);
     const d5 = vt(["ticket", "done", "T-005"], P);
     expect("T-005 merged and done", m5.code === 0 && d5.code === 0, m5.out + "\n" + d5.out);
@@ -359,17 +362,19 @@ async function demoTabs(dir: string, trust: boolean): Promise<void> {
 async function demoHeavy(): Promise<void> {
   const cwd = mkdtempSync(join(tmpdir(), "vixtab-heavy-"));
   gitOk(cwd, "init", "-q");
+  // Slots of its own: the machine's slots are shared by every project, and real heavy runs would make the demo wait.
+  const env = { VIXTAB_MACHINE_LOCKS: join(cwd, ".locks") };
   console.log("Five heavy runs ask for 2 slots at once (each holds 300 MB for 6 s): watch them wait for a free slot.");
   const t0 = Date.now();
   const runs = await Promise.all(
     [1, 2, 3, 4, 5].map(async (i) => {
-      const r = await vtAsync(["heavy", "--mem", "1G", "--slots", "2", "--", ...self, "playground", "hog", "300M", "6"], cwd);
+      const r = await vtAsync(["heavy", "--mem", "1G", "--slots", "2", "--", ...self, "playground", "hog", "300M", "6"], cwd, env);
       console.log(`  run ${i} finished after ${((Date.now() - t0) / 1000).toFixed(0)} s (exit ${r.code})`);
       return r;
     }),
   );
   console.log(`\nA run capped at 512 MB tries to use 1.5 GB (${platform.memoryCapKind()}):`);
-  const over = await vtAsync(["heavy", "--mem", "512M", "--", ...self, "playground", "hog", "1536M", "3"], cwd);
+  const over = await vtAsync(["heavy", "--mem", "512M", "--", ...self, "playground", "hog", "1536M", "3"], cwd, env);
   console.log(`  exit ${over.code} — ${over.code !== 0 ? "stopped by the cap, as intended" : "NOT stopped (no memory cap on this machine)"}`);
   rmSync(cwd, { recursive: true, force: true });
   if (runs.some((r) => r.code !== 0)) process.exitCode = 1;

@@ -3,15 +3,34 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSy
 import { join } from "node:path";
 import { run, runInherit } from "../core/run.ts";
 import { HOME } from "../core/util.ts";
+import { type CapHost, type CapMode, type CapPlan, cappedArgv, describeCap, linuxHost, planCap, prepareCgroup, removeCgroup } from "./memcap.ts";
 import type { Platform, Proc } from "./types.ts";
 
 const meminfo = () => readFileSync("/proc/meminfo", "utf8");
 const field = (t: string, k: string) => Number(new RegExp(`^${k}:\\s+(\\d+)`, "m").exec(t)?.[1] ?? 0);
 
-let systemdScope: boolean | undefined;
-function hasSystemdScope(): boolean {
-  if (systemdScope === undefined) systemdScope = run(["systemd-run", "--user", "--scope", "-q", "true"]).code === 0;
-  return systemdScope;
+// The memory cap (see memcap.ts), probed once per process and mode.
+let host: CapHost | undefined;
+const plans = new Map<CapMode, CapPlan>();
+function capPlan(mode: CapMode = "auto"): CapPlan {
+  let p = plans.get(mode);
+  if (!p) plans.set(mode, (p = planCap((host ??= linuxHost()), mode)));
+  return p;
+}
+
+/** The command line of one capped run, and its cgroup to remove afterwards. A cgroup that cannot be set up falls back to prlimit. */
+function cappedRun(cmd: string[], capMB: number, mode: CapMode = "auto"): { argv: string[]; cgroup?: string } {
+  const p = capPlan(mode);
+  if (p.kind !== "cgroup") return { argv: cappedArgv(p, cmd, capMB) };
+  try {
+    const cgroup = prepareCgroup(p, capMB, `${process.pid}-${Date.now().toString(36)}`);
+    if (p.split) plans.set(mode, { ...p, split: false }); // done once
+    return { argv: cappedArgv(p, cmd, capMB, cgroup), cgroup };
+  } catch (e) {
+    const next: CapPlan = mode === "auto" ? planCap(host!, "prlimit") : { kind: "none", why: "the cgroup could not be set up" };
+    console.error(`  vixtab: cannot set up the cgroup cap (${(e as Error).message.split("\n")[0]}); using ${describeCap(next)}`);
+    return { argv: cappedArgv(next, cmd, capMB) };
+  }
 }
 
 export const linux: Platform = {
@@ -110,13 +129,29 @@ export const linux: Platform = {
         return `${pid} ${Math.round(Number(rss) / 1024)}MB ${a.join(" ").slice(0, 150)}`;
       }).join("\n"),
 
-  memoryCapKind: () => (hasSystemdScope() ? "systemd user scope (MemoryMax)" : "none: no systemd user session (WSL/container) — runs are not capped"),
+  memoryCapKind: (mode) => describeCap(capPlan(mode)),
 
-  async runCapped(cmd, capMB) {
-    if (hasSystemdScope()) {
-      return runInherit(["systemd-run", "--user", "--scope", "-q", "-p", `MemoryMax=${capMB}M`, "-p", "MemorySwapMax=4G", "--nice=10", "--", ...cmd]);
+  async runCapped(cmd, capMB, mode) {
+    const r = cappedRun(cmd, capMB, mode);
+    try {
+      return await runInherit(r.argv);
+    } finally {
+      if (r.cgroup) removeCgroup(r.cgroup);
     }
-    return runInherit(["nice", "-n", "10", ...cmd]);
+  },
+
+  // A background run (headless) outlives this process: its empty cgroup is removed by a later run's sweep.
+  cappedArgv: (cmd, capMB, mode) => cappedRun(cmd, capMB, mode).argv,
+  contain: () => true, // spawned detached: setsid() made it the leader of its own process group
+
+  stopGroup(pid, _name, force) {
+    if (!Number.isInteger(pid) || pid <= 1) return false;
+    try {
+      process.kill(-pid, force ? "SIGKILL" : "SIGTERM");
+      return true;
+    } catch {
+      return false; // no such group (ESRCH): every process of it has exited
+    }
   },
 
   rendererLoad() {

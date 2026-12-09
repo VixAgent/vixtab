@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.11.0 — 2026-12-09
+
+- **Remote jobs in the panel.** Connected to a job source (`vixtab remote connect <url>`), the panel shows a **Remote jobs**
+  group: the jobs of the last 14 days with their state, result and branch; a job expands into its summary, commits, pull
+  request, tokens and duration. One `vixtab remote watch` runs per machine (the first window starts it, another takes over
+  when that window closes). Notifications when a job changes (setting `vixtab.remote.notify`); commands **Open remote job
+  result**, **Open remote job on the web**, **Show remote job log**.
+- **Jobs offered to this machine:** a notification with Open, Later and Decline; offers stay at the top of **Remote jobs**
+  until you open or decline them.
+- The CLI of this version: `ticket merge` runs the tests before it queues for the merge lock and re-tests under it only when
+  main moved (`VIXTAB_PHASE`, `VIXTAB_BASE`, `VIXTAB_TESTED`, `VIXTAB_CHANGED_FILES` for the test command, `merge.testTimeout`);
+  heavy slots are shared by every project on the machine; `vixtab worktree list` / `prune`; `ticket done` deletes the whole
+  worktree on Windows. See the repository's CHANGELOG.
+
 ## 0.10.0 — 2026-11-22
 
 - **Opening a tab no longer takes minutes: no window is asked any more.** Measured on a machine with 20 registered VS Code

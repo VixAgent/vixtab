@@ -1,27 +1,32 @@
-// vixtab session open | close | count | list | queue — Claude Code tabs, one fresh session per ticket.
+// vixtab session open | resume | close | count | list | queue — Claude Code tabs, one fresh session per ticket; headless runs.
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { hostname } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { has, parseArgs, str } from "../core/args.ts";
 import {
   type WindowInfo, type WindowTabs, callerWindow, census, censusNow, findWindow, forgetCensus, openTicketWindow, send, windowInfo, windowTabs,
   windows,
   windowsWithLabel,
 } from "../core/bridge.ts";
-import { type SessionEntry, TrustNeeded, claudeVersion, createLabeledSession, liveSessionsUnder, registry } from "../core/claude.ts";
+import { type SessionEntry, TrustNeeded, claudeVersion, createLabeledSession, findClaudeBinary, liveSessionsUnder, registry } from "../core/claude.ts";
 import { isModelName, modelArg, sessionModel } from "../core/board.ts";
-import { syncBoard, ticketOnBoard } from "../core/boardstore.ts";
+import { boardWhere, syncBoard, ticketOnBoard } from "../core/boardstore.ts";
+import {
+  type Run, type RunMeta, type RunWhy, type UsageOutcome, type UsageStop, errorTail, liveRuns, runOf, shownRuns, startRun, stopRun, supervise, waitStarted,
+} from "../core/headless-runs.ts";
 import { type Config, isId, labelName, loadConfig, sessionLabel } from "../core/config.ts";
+import { emitEvent } from "../core/events.ts";
 import { type Owner, type WaitState, gone } from "../core/locks.ts";
 import { locksOf } from "../core/mainline.ts";
 import { alive } from "../core/proc.ts";
 import { measure } from "../core/resources.ts";
-import { type TabEvent, fmtDuration, logTab, openTabByLabel, readTabLog, ticketStatus } from "../core/tabs.ts";
-import { usageGate } from "../core/usage.ts";
+import { type TabEvent, clock, fmtDuration, latestOpens, logTab, openTabByLabel, readTabLog, ticketStatus } from "../core/tabs.ts";
+import { droppedLine, importTranscript, readTranscript } from "../core/transcript.ts";
+import { usageGate, usageLimit, waitBelowLimit } from "../core/usage.ts";
 import { platform } from "../platform/index.ts";
-import { VixError, fail, isInside, native, norm, samePath, sleep, writeAtomic } from "../core/util.ts";
+import { VixError, fail, fileKey, isInside, native, norm, samePath, sleep, writeAtomic } from "../core/util.ts";
 
-export const HELP = `vixtab session — fresh, labeled Claude Code tabs in VS Code
+export const HELP = `vixtab session — fresh, labeled Claude Code tabs in VS Code, or headless runs without it (--headless)
 
   session open <name> [<name>…] [--cwd DIR] [--prompt TEXT] [--model M] [--focus] [--here] [--trust] [--no-gate]
                [--wait S] [--wait-gate[=S]] [--parallel N] [--timings]
@@ -59,18 +64,66 @@ export const HELP = `vixtab session — fresh, labeled Claude Code tabs in VS Co
         session=… line is printed with existing=yes, so a caller that was interrupted can carry on) · 6 resource gate
         closed, every window full, or the line did not move within --wait (queue the ticket, retry later; with "usage:"
         the Claude account is at the usage limit: wait for it with vixtab usage wait)
+  session open <name> [<name>…] --headless [--model M] [--max-minutes N] [--max-turns N] [--prompt TEXT] [--cwd DIR]
+               [--permission-mode M] [--no-gate] [--wait S] [--wait-gate[=S]] [--parallel N] [--timings]
+        No VS Code: runs claude -p --output-format stream-json --verbose in the background (a server, WSL, a container).
+        Prompt (on stdin): for a ticket id, "Work on ticket <id> with the vixtab-ticket skill (board: …)" and the ticket,
+        then --prompt; for another name, --prompt alone. It runs in the repository, like a tab (--cwd DIR elsewhere): the
+        session claims the ticket and works in its worktree. The binary: VIXTAB_CLAUDE_BIN, the Claude Code VS Code
+        extension's, else claude on PATH. --model as for tabs (else the ticket's Model line); --max-turns and
+        --permission-mode are passed to claude; --max-minutes N stops the run after N minutes. Permissions otherwise come
+        from the user's Claude Code settings, as for tabs (claude -p refuses tools that would ask).
+        Same gate as tabs (RAM, swap, commit, CPU, sessions.max, usage limit, --wait-gate) plus "headless": { "max": n } in
+        vixtab.config.json (default 2, 0 = no cap of its own; VIXTAB_HEADLESS_MAX): runs alive and being started (not
+        those waiting for the usage limit). The session gets VIXTAB_HEADLESS=1: the vixtab-ticket skill then ends the run
+        after vixtab ticket ask, and vixtab ticket answer resumes it with the answer (see session resume).
+        Each run of a name has the next number and its folder, <home>/headless/<name>/<run>/ (the last 10 are kept):
+        run.json, prompt.txt, pid, session_id (from the stream's system/init line), stream.jsonl, stderr.log, exit
+        ({"code":…,"reason":"exited|max-minutes|closed|failed|usage|lost"}, written last, once everything the run started
+        has stopped). vixtab wait <id> reports "exit <id> <code>" when the last run ends ("exit <id> <code> <how>" when
+        VixTab stopped it or it failed).
+        Usage limit: a run whose claude stops at the limit (the stream's result line, or stderr) waits as vixtab usage
+        wait does (state "waiting (usage limit)"; event usage_wait), then resumes once by itself, through the gate
+        (--wait-gate 900 s). Stopping at the limit again is "failed usage" (wait: exit <id> <code> failed usage).
+        Prints: session=<uuid> name=<name> pid=<claude pid> label=<label> mode=headless model=<model or default> run=<n>
+        dir=<folder>
+        Exit codes: 2 bad arguments, or neither a ticket nor --prompt · 3 no Claude CLI, or the run ended at once (its
+        stderr follows) · 5 a run of that name is alive (its session=… line is printed with existing=yes), or a tab has the
+        label · 6 resource gate closed (as for tabs; "headless runs n ≥ max m" when headless.max is reached)
+  session resume <name> [--prompt TEXT] [--model M] [--max-minutes N] [--max-turns N] [--permission-mode M] [--no-gate]
+               [--wait S] [--wait-gate[=S]] [--timings]
+        Resume the last headless run of <name>: claude -p --resume <its session id> --output-format stream-json --verbose,
+        in the folder that session ran in, with --prompt as the prompt (default: "Continue ticket <id> … where you
+        stopped"). A new run of the name, with the same gate and files as session open --headless; model, limits and
+        permission mode of the run it continues unless given (a run opened with --no-gate skips the gate again).
+        ticket answer and ticket claim --takeover resume this way by themselves.
+        Prints: the session= line with resumed=<why> (answer, resume, takeover, usage).
+        Exit codes: 2 no headless run of <name>, or none with a session id · 5 that run is alive · 3, 6 as for open
+        --headless
+  session import <file.jsonl[.gz]> --cwd <folder> --label <label> [--id <uuid>]
+        Make a Claude Code transcript from another machine (a job runner, another account) a session of <folder> here: a
+        new session id (or --id), every line's sessionId and cwd rewritten, titled <label>. Keeps the conversation in its
+        order; leaves out the other machine's metadata (its title, account, API requests, file backups, costs, modes) and
+        the summaries of other sessions. Plain or gzip. Prints session=<uuid> file=<path> model=<model it resumes on>
+        lines=<n>, then where it came from and what was left out. Open it in a tab of <folder> with vixtab tab open <uuid>
+        (vixtab remote open does all of this for a job). Exit codes: 2 bad file, folder or label · 5 --id exists already
   session close <name> [<pid>]     close this project's tab labeled <prefix>-<name> (windows of other projects are never
         searched); with pid, wait until that CLI has exited.
         Tab actions run one at a time; closing a tab can take up to a minute while Claude Code shuts the session down.
-        Exit codes: 1 no tab or several tabs with this label · 2 the CLI did not exit · 4 extension did not answer
-  session count                    sessions of this repo, the resource gate ("open: yes" or what is missing), the Claude tabs
+        A headless run of <name> that is alive is stopped instead, by its recorded pid only: its process group (Linux:
+        SIGTERM, SIGKILL after 5 s) or its job object (Windows), and close waits until it has exited (up to 30 s).
+        Exit codes: 1 no tab or several tabs with this label · 2 the CLI (or the headless run) did not exit · 4 extension did
+        not answer
+  session count                    sessions of this repo (headless runs included), the resource gate ("open: yes" or what is
+                                   missing), the headless runs alive and their cap (headless runs: 1/2), the Claude tabs
                                    of each VS Code window and its cap (claude_tabs=3/6) and who counted them, and the busiest
                                    renderer thread of each local VS Code window. No window is asked: each window keeps its
                                    tabs in ~/.cache/vixtab/window-tabs, and a window with an older extension is counted
                                    from its Claude processes
   session queue                    this project's openers: who checks the gate now (and what it waits for), who is in line,
                                    the tabs being opened and their step, how long recent opens took, windows not answering
-  session list                     live Claude sessions of this repo (pid, name, session id, cwd)
+  session list                     live Claude sessions of this repo (pid, name, session id, cwd), then its headless runs
+                                   (pid, label, session id, state, model, start, cwd: the running ones, the last 10 ended)
   (every Claude tab of this machine by window, and the closed ones: vixtab tabs)
 
 Resource gate (no fixed session cap by default): RAM in use ≤ 92 % (maxRam), counting the RAM reserved for tabs being opened
@@ -89,12 +142,14 @@ unknown usage does not close the gate.`;
 export type OpenRecord = {
   label: string; pid: number; host: string; started: number; phase: string; since: number; at: number; reserved: boolean;
   window?: number; done?: number;
+  /** A headless run (session open --headless), not a tab. */
+  mode?: "headless";
 };
 export const RESERVE_MS = 90_000;
 const GATE_POLL_MS = 10_000;
 export const opensDir = (c: Config) => join(c.locks, "opens");
 /** File-name form of a label: letters, digits, . _ - kept, anything else as _<hex>. */
-export const labelKey = (label: string) => label.replace(/[^A-Za-z0-9_.-]/g, (ch) => `_${ch.codePointAt(0)!.toString(16)}`);
+export const labelKey = fileKey;
 
 const readJson = (p: string): any => {
   for (let i = 0; i < 2; i++) {
@@ -138,11 +193,11 @@ export function openRecords(c: Config, now = Date.now()): OpenRecord[] {
 class OpenTrack {
   file: string;
   r: OpenRecord;
-  constructor(c: Config, label: string) {
+  constructor(c: Config, label: string, mode?: "headless") {
     mkdirSync(opensDir(c), { recursive: true });
     const now = Date.now();
     this.file = join(opensDir(c), `${labelKey(label)}.${process.pid}.${now}.json`);
-    this.r = { label, pid: process.pid, host: hostname(), started: platform.startKey(process.pid), phase: "check", since: now, at: now, reserved: false };
+    this.r = { label, pid: process.pid, host: hostname(), started: platform.startKey(process.pid), phase: "check", since: now, at: now, reserved: false, ...(mode ? { mode } : {}) };
     this.write();
   }
   write(must = false) {
@@ -170,7 +225,9 @@ class OpenTrack {
   }
 }
 export async function gate(c: Config) {
-  const n = liveSessionsUnder([c.repo, c.home]).length;
+  // Headless runs are sessions too (counted once when Claude Code also lists their CLI).
+  const live = liveSessionsUnder([c.repo, c.home]), pids = new Set(live.map((s) => s.pid));
+  const n = live.length + liveRuns(c).filter((r) => !r.pid || !pids.has(r.pid)).length;
   const opens = openRecords(c).filter((r) => r.reserved);
   // A tab being opened has no CLI yet: count it against sessions.max, or parallel openers would all fit under the cap.
   const flying = opens.filter((r) => !r.done).length;
@@ -233,18 +290,24 @@ const bridgeIO: WindowIO = {
  * The counts come from the census (no window is asked; see bridge.ts), plus the tabs other openers are about to put there. A
  * window that does not answer is never used. A new ticket window opens under the project's "ticket-window" lock, after one
  * more look: openers running side by side would otherwise each open one.
+ * projectOnly: the caller's window only when it shows cwd, else the project's own main window, else as if there were no
+ * caller's window (its ticket windows, or a new one) — remote open and accept, run from a window of another project.
  */
-export async function chooseWindow(c: Config, cwd: string, here: boolean, io: WindowIO = bridgeIO): Promise<Target> {
-  const { win: base, pinned } = io.base(cwd);
+export async function chooseWindow(c: Config, cwd: string, here: boolean, io: WindowIO = bridgeIO, projectOnly = false): Promise<Target> {
+  let { win: base, pinned } = io.base(cwd);
   if (here) return { win: base, stack: false, max: 0 };
   io.recount?.();
   const all = io.windows();
+  if (projectOnly && !all.some((w) => w.pid === base && w.folders.some((f) => samePath(f, cwd)))) {
+    base = all.find((w) => w.kind !== "tickets" && w.folders.some((f) => samePath(f, cwd)))?.pid ?? 0;
+    pinned = false;
+  }
   const count = async (win: number) => {
     const t = await io.tabs(win);
     return t.n < 0 ? t : { ...t, n: t.n + (io.pending?.(c, win) ?? 0) };
   };
   const baseKind = all.find((w) => w.pid === base)?.kind;
-  if (pinned || c.tabs.mode === "columns") {
+  if (base > 0 && (pinned || c.tabs.mode === "columns")) {
     const t = await count(base), max = capOf(c, baseKind, t.max);
     if (t.n >= max) fail(`NOT OPENED: ${holds(base, t.n, max)} — queue the ticket and retry when a tab has closed`, 6);
     return { win: base, stack: false, max };
@@ -297,19 +360,30 @@ export type OpenOptions = {
   timings: boolean;
   /** Progress lines (stderr). */
   say: (line: string) => void;
+  /** Headless runs only: stop the run after this many minutes; passed to claude -p. */
+  maxMinutes?: number;
+  maxTurns?: number;
+  permissionMode?: string;
+  /**
+   * Open this existing session (titled with the label already, such as one `session import` wrote) instead of creating one:
+   * no CLI bootstrap, no model turn. `model`: the one it resumes on (that of its last answer), for the session= line.
+   */
+  session?: { id: string; model: string | null };
+  /** Only a window that shows cwd (see chooseWindow's projectOnly): a tab for another project than the caller's window's. */
+  projectWindow?: boolean;
 };
 
 /** What opening a tab talks to: VS Code windows, the Claude CLI, the machine. Fakes in the tests. */
 export type OpenDeps = {
   holders: (label: string) => Promise<number[]>;
-  choose: (c: Config, cwd: string, here: boolean) => Promise<Target>;
+  choose: (c: Config, cwd: string, here: boolean, projectOnly?: boolean) => Promise<Target>;
   create: typeof createLabeledSession;
   send: (action: string, args: Record<string, unknown>, timeoutMs: number, win: number) => Promise<any>;
   registry: () => SessionEntry[];
   gate: (c: Config) => Promise<{ line: string; missing: string[] }>;
   log: (e: TabEvent) => void;
 };
-export const realDeps: OpenDeps = { holders: windowsWithLabel, choose: (c, cwd, here) => chooseWindow(c, cwd, here), create: createLabeledSession, send, registry, gate, log: (e) => logTab(e) };
+export const realDeps: OpenDeps = { holders: windowsWithLabel, choose: (c, cwd, here, projectOnly) => chooseWindow(c, cwd, here, bridgeIO, projectOnly), create: createLabeledSession, send, registry, gate, log: (e) => logTab(e) };
 
 /** The session= line, from the tab's registry entry. */
 function sessionLine(e: SessionEntry, label: string, win: number, model: string | null, stacked = false): string {
@@ -345,7 +419,7 @@ const median = (xs: number[]) => {
 class GateClosed extends Error {}
 
 /** Wait in line for the session-open lock, then for the resource gate; reserve RAM for this tab. */
-async function passGate(c: Config, label: string, track: OpenTrack, o: OpenOptions, lap: (step: string) => void, d: OpenDeps): Promise<void> {
+async function passGate(c: Config, label: string, track: OpenTrack, o: OpenOptions, lap: (step: string) => void, check: OpenDeps["gate"]): Promise<void> {
   const L = locksOf(c);
   const hold = median(recentTimings(c, 20).map((m) => (m.gate ?? 0))) || 2000;
   let said = "", saidAt = 0;
@@ -374,7 +448,7 @@ async function passGate(c: Config, label: string, track: OpenTrack, o: OpenOptio
     const until = Date.now() + o.gateWaitMs;
     let why = "";
     for (;;) {
-      const g = await d.gate(c);
+      const g = await check(c);
       if (!g.missing.length) break;
       const now = g.missing.join("; ");
       // The usage limit resets after hours: that is a pause for the orchestrator (vixtab usage wait), not a wait here.
@@ -406,12 +480,12 @@ export async function openOne(c: Config, rawName: string, o: OpenOptions, d: Ope
   const cwd = o.cwd;
   // --model, else the Model line of the ticket named <name> (on the board), else the user's default.
   let ticketText: string | null = null;
-  if (o.model === undefined && isId(c, name)) {
+  if (o.model === undefined && !o.session && isId(c, name)) {
     syncBoard(c);
     ticketText = ticketOnBoard(c, name)?.text ?? null;
   }
-  const model = sessionModel(o.model, ticketText);
-  if (model && !isModelName(model)) fail(`the Model line of ${name} is not a model name: ${model}`, 2);
+  const model = o.session ? (o.session.model ?? undefined) : sessionModel(o.model, ticketText);
+  if (model && !o.session && !isModelName(model)) fail(`the Model line of ${name} is not a model name: ${model}`, 2);
 
   // This label is opened by one command at a time (two openers of one label would both find it free in every window).
   const L = locksOf(c);
@@ -433,7 +507,7 @@ export async function openOne(c: Config, rawName: string, o: OpenOptions, d: Ope
       fail(`a Claude tab labeled "${label}" is already open (window ${holders.join(", ")})${holders.some((w) => !ofProject(c, w)) ? ` in another project: give one of them its own "sessionPrefix" in vixtab.config.json` : ""}`, 5);
     }
     lap("check");
-    if (o.gate) await passGate(c, label, track, o, lap, d);
+    if (o.gate) await passGate(c, label, track, o, lap, d.gate);
     else track.reserve();
     lap("gate");
     const ownFolder = (win: number) => {
@@ -443,19 +517,21 @@ export async function openOne(c: Config, rawName: string, o: OpenOptions, d: Ope
       return info;
     };
     track.set("window");
-    let target = await d.choose(c, cwd, o.here);
+    let target = await d.choose(c, cwd, o.here, o.projectWindow);
     const info = ownFolder(target.win);
     lap("window");
     track.set("create", target.win);
     let id: string;
-    try {
-      // The target window has the folder open and runs VixTab, so VS Code trusts it: no CLI trust prompt (see claude.ts).
-      id = await d.create(label, cwd, o.trust, { vscodeTrusted: !!info, model });
-    } catch (e) {
-      if (e instanceof TrustNeeded)
-        fail(`trust: Claude Code has not been told to trust ${native(cwd)} yet. Ask the user; if they agree, run the same command with --trust (VixTab then answers "Yes, I trust this folder" once).`, 3);
-      throw e;
-    }
+    if (o.session) id = o.session.id;
+    else
+      try {
+        // The target window has the folder open and runs VixTab, so VS Code trusts it: no CLI trust prompt (see claude.ts).
+        id = await d.create(label, cwd, o.trust, { vscodeTrusted: !!info, model });
+      } catch (e) {
+        if (e instanceof TrustNeeded)
+          fail(`trust: Claude Code has not been told to trust ${native(cwd)} yet. Ask the user; if they agree, run the same command with --trust (VixTab then answers "Yes, I trust this folder" once).`, 3);
+        throw e;
+      }
     lap("create");
     // The window counts its Claude tabs once more right before opening, in its queue of tab actions: creating the session
     // took seconds, and other openers may have filled it meanwhile. Full ⇒ choose again (extensions up to 0.8.0 ignore max).
@@ -467,7 +543,7 @@ export async function openOne(c: Config, rawName: string, o: OpenOptions, d: Ope
       if (!opened.full) break;
       if (tries >= 5) fail(`NOT OPENED: session=${id}: ${holds(target.win, opened.held, opened.max)} — queue the ticket and retry later`, 6);
       track.set("window"); // not pending in the full window any more while choosing again
-      target = await d.choose(c, cwd, o.here);
+      target = await d.choose(c, cwd, o.here, o.projectWindow);
       ownFolder(target.win);
       lap("window");
       track.set("open", target.win);
@@ -486,6 +562,7 @@ export async function openOne(c: Config, rawName: string, o: OpenOptions, d: Ope
     track.done(target.win);
     ok = true;
     d.log({ ev: "open", at: Date.now(), label, sessionId: entry.sessionId, pid: entry.pid, cwd, window: target.win, model: model ?? null, ms });
+    emitEvent(c, "session_started", name, { session_id: entry.sessionId, model: model ?? "default", mode: "tab", label, pid: entry.pid, window: target.win });
     const out = [sessionLine(entry, label, target.win, model ?? null, target.stack)];
     if (target.note) out.push(target.note);
     if (o.timings) out.push(`timings ${label}: ${STEPS.filter((k) => ms[k] !== undefined).map((k) => `${k}=${secs(ms[k])}`).join(" ")} total=${secs(ms.total)}`);
@@ -496,6 +573,205 @@ export async function openOne(c: Config, rawName: string, o: OpenOptions, d: Ope
     if (!ok && track.r.phase !== "done") track.drop();
     claim();
   }
+}
+
+/// ── Headless runs ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+export type HeadlessDeps = Pick<OpenDeps, "gate" | "holders"> & {
+  /** How long to wait for the run's session id (the stream's init line). */
+  startWaitMs?: number;
+};
+const realHeadless: HeadlessDeps = { gate, holders: windowsWithLabel };
+
+/**
+ * The resource gate of a headless run: the tabs' gate (RAM, swap, commit, CPU, sessions.max, usage limit) plus headless.max,
+ * the runs alive and those being started (one per label). A run that waits for the usage limit to reset runs nothing: it does
+ * not count.
+ */
+export async function headlessGate(c: Config, label: string, base: OpenDeps["gate"] = gate): Promise<{ line: string; missing: string[] }> {
+  const g = await base(c);
+  const busy = new Set([...liveRuns(c).filter((r) => !r.waiting).map((r) => r.meta.label), ...openRecords(c).filter((r) => r.mode === "headless" && r.reserved && !r.done).map((r) => r.label)]);
+  busy.delete(label);
+  const max = c.headless.max, missing = [...g.missing];
+  if (max > 0 && busy.size >= max) missing.unshift(`headless runs ${busy.size} ≥ max ${max}`);
+  return { ...g, missing, line: `${g.line} headless=${busy.size}${max > 0 ? `/${max}` : ""}` };
+}
+
+/** The prompt of a headless run: the line that assigns a ticket to a tab and the ticket itself, then --prompt. */
+export function headlessPrompt(c: Config, name: string, ticket: string | null, extra?: string): string {
+  const parts: string[] = [];
+  if (ticket) parts.push(`Work on ticket ${name} with the vixtab-ticket skill (board: ${boardWhere(c)}). You run headless (claude -p): nobody watches this conversation, and it ends with your last message.`, ticket.trim());
+  if (extra?.trim()) parts.push(extra.trim());
+  return parts.join("\n\n") + "\n";
+}
+
+/** Why VixTab resumes a run, and what it tells the session: the answer, a takeover, the usage limit's reset, or just "go on". */
+export type ResumeWhy = Exclude<RunWhy, "open">;
+export function resumePrompt(c: Config, name: string, why: ResumeWhy, x: { answer?: string; question?: number; worktree?: string } = {}): string {
+  const ticket = isId(c, name);
+  const questions = ticket ? ` Answers to your questions: vixtab ticket show ${name} --questions.` : "";
+  switch (why) {
+    case "answer":
+      return `The answer to your question${x.question ? ` #${x.question}` : ""} on ticket ${name} (vixtab ticket answer):\n\n${x.answer ?? ""}\n\nContinue the ticket with the vixtab-ticket skill.\n`;
+    case "takeover":
+      return `The claim of ticket ${name} was taken over for you (vixtab ticket claim --takeover): do not claim it again. Continue the ticket with the vixtab-ticket skill where you stopped, in its worktree${x.worktree ? ` ${x.worktree}` : ""} (run source .vixtab.env there again: its port may have changed).${questions}\n`;
+    case "usage":
+      return `You stopped at the Claude usage limit; it has reset now. Continue where you stopped${ticket ? `, on ticket ${name} with the vixtab-ticket skill` : ""}.${questions}\n`;
+    default:
+      return ticket ? `Continue ticket ${name} with the vixtab-ticket skill where you stopped.${questions}\n` : "Continue where you stopped.\n";
+  }
+}
+
+/** The session= line of a headless run. */
+export const headlessLine = (r: Run, name: string) =>
+  `session=${r.sessionId ?? r.meta.sessionId} name=${name} pid=${r.pid ?? 0} label=${r.meta.label} mode=headless model=${r.meta.model ?? "default"} run=${r.run}${r.meta.resumes ? ` resumed=${r.meta.why ?? "resume"}` : ""} dir=${native(r.dir)}`;
+/** One line per headless run, for session list / count. */
+export const runRow = (r: Run) =>
+  `${String(r.pid ?? "-").padEnd(8)} ${r.meta.label.padEnd(26)} ${r.sessionId ?? r.meta.sessionId} headless ${r.state} run=${r.run} model=${r.meta.model ?? "default"} started=${clock(r.meta.at)} ${native(r.meta.cwd)}`;
+
+/** A resume: the run it continues (its session id), the prompt, why; `own` = the folder of the supervisor that resumes itself. */
+export type Resume = { prev: Run; prompt: string; why: ResumeWhy; own?: string };
+
+/**
+ * Start a headless run (`claude -p --output-format stream-json` in the background) named `rawName`; returns the lines to print.
+ * Same steps as a tab without the windows: one opener per label, the session-open line, the resource gate (plus
+ * headless.max) and the RAM reservation. With `resume`: `claude -p --resume <its session id>` in that session's folder, with
+ * the prompt given, the model and limits of the run it continues unless `o` sets them, and the gate unless that run was opened
+ * with --no-gate. Throws a VixError with the exit code on failure.
+ */
+export async function openHeadless(c: Config, rawName: string, o: OpenOptions, d: HeadlessDeps = realHeadless, resume?: Resume): Promise<string[]> {
+  const t0 = Date.now(), ms: Record<string, number> = {};
+  let mark = t0;
+  const lap = (k: string) => {
+    const now = Date.now();
+    ms[k] = (ms[k] ?? 0) + now - mark;
+    mark = now;
+  };
+  const name = labelName(c, rawName);
+  const was = resume?.prev.meta;
+  const label = was?.label ?? sessionLabel(c, name);
+  if ([...label].length > 25 || !/^[\p{L}\p{N} ._#-]+$/u.test(label)) fail(`label ${label}: at most 25 letters, digits, spaces or . _ # - (the project prefix included)`, 2);
+  let ticketText: string | null = null;
+  if (!resume && isId(c, name)) {
+    syncBoard(c);
+    ticketText = ticketOnBoard(c, name)?.text ?? null;
+  }
+  if (!resume && !ticketText && !o.prompt?.trim()) fail(`${name} is not a ticket on the board (${boardWhere(c)}): give the run its prompt with --prompt`, 2);
+  const model = was ? (o.model === undefined ? (was.model ?? undefined) : sessionModel(o.model, null)) : sessionModel(o.model, ticketText);
+  if (model && !isModelName(model)) fail(`the Model line of ${name} is not a model name: ${model}`, 2);
+  const bin = findClaudeBinary() ?? fail("Claude Code CLI not found: install Claude Code (claude on PATH, or the VS Code extension), or set VIXTAB_CLAUDE_BIN", 3);
+
+  const L = locksOf(c);
+  const claimName = `open-${labelKey(label)}`;
+  // A supervisor that resumes its own run waits for the label: the command that opened the run may still be printing it.
+  const claim = resume?.own ? await L.take(claimName, 120_000, `resume ${label}`).catch(() => null) : L.tryTake(claimName, `open ${label}`);
+  if (!claim) {
+    const w = L.owner(claimName);
+    fail(`"${label}" is being opened right now by another command (pid ${w?.pid ?? "?"}, since ${w?.at ?? "?"})`, 5);
+  }
+  const track = new OpenTrack(c, label, "headless");
+  let ok = false;
+  try {
+    const prev = runOf(c, name);
+    if (prev?.alive && prev.dir !== resume?.own) {
+      console.log(`${headlessLine(prev, name)} existing=yes`);
+      fail(`a headless run of ${name} is already running (${prev.state}, pid ${prev.pid ?? "?"}, started ${clock(prev.meta.at)}): vixtab session close ${name} stops it`, 5);
+    }
+    const holders = await d.holders(label);
+    if (holders.length) fail(`a Claude tab labeled "${label}" is open (window ${holders.join(", ")}): one session per ticket`, 5);
+    lap("check");
+    const gated = o.gate && was?.gate !== false;
+    if (gated) await passGate(c, label, track, o, lap, (cc) => headlessGate(cc, label, d.gate));
+    else track.reserve();
+    lap("gate");
+    track.set("start");
+    // A resume continues the session (same id, no --fork-session); --session-id goes only with a new one.
+    const sessionId = resume ? resume.prev.sessionId! : crypto.randomUUID();
+    const maxTurns = o.maxTurns ?? was?.maxTurns ?? undefined, maxMinutes = o.maxMinutes ?? was?.maxMinutes ?? undefined;
+    const permissionMode = o.permissionMode ?? was?.permissionMode ?? undefined;
+    const argv = [
+      bin, "-p", ...(resume ? ["--resume", sessionId] : []), "--output-format", "stream-json", "--verbose", ...(resume ? [] : ["--session-id", sessionId]), "-n", label,
+      ...(model ? ["--model", model] : []),
+      ...(maxTurns ? ["--max-turns", String(maxTurns)] : []),
+      ...(permissionMode ? ["--permission-mode", permissionMode] : []),
+    ];
+    // headless.mem: Linux wraps the command in the cap of vixtab heavy (the pid stays claude's through exec); Windows has no
+    // such command line, the supervisor gives the run's job object the limit instead.
+    const memMB = c.headless?.memMB ?? null;
+    const capped = memMB ? platform.cappedArgv(argv, memMB, c.heavy?.cap) : null;
+    // The supervisor appends session_started and exit to vixtab events, in that order (a run can end before this returns).
+    const meta: RunMeta = {
+      // Claude Code keeps a session under the folder it ran in: a resume must run there too.
+      name, label, cwd: was?.cwd ?? o.cwd, model: model ?? null, at: Date.now(), host: hostname(), maxMinutes: maxMinutes ?? null, maxTurns: maxTurns ?? null, sessionId,
+      argv: capped ?? argv, memMB, events: { home: c.home, locks: c.locks },
+      why: resume?.why ?? "open", resumes: resume ? sessionId : null,
+      // Counts the resumes after the usage limit in a row: any other resume starts again from 0.
+      usageResumes: resume?.why === "usage" ? (was?.usageResumes ?? 0) + 1 : 0,
+      permissionMode: permissionMode ?? null, gate: gated, config: c,
+    };
+    const { dir, supervisor } = startRun(c, meta, resume ? resume.prompt : headlessPrompt(c, name, ticketText, o.prompt));
+    const r = await waitStarted(dir, supervisor, d.startWaitMs ?? 60_000);
+    lap("start");
+    if (!r || (!r.alive && !r.sessionId)) fail(`the headless run of ${name} ended at once (${r?.state ?? "no run"}; ${native(dir)}):\n${errorTail(dir) || "(no output)"}`, 3);
+    ms.total = Date.now() - t0;
+    track.done();
+    ok = true;
+    const out = [headlessLine(r, name)];
+    if (!r.sessionId) out.push(`WARNING: no init line from claude within ${Math.round((d.startWaitMs ?? 60_000) / 1000)} s: session= is the id it was given`);
+    if (o.timings) out.push(`timings ${label}: ${["check", "queue", "gate", "start"].filter((k) => ms[k] !== undefined).map((k) => `${k}=${secs(ms[k])}`).join(" ")} total=${secs(ms.total)}`);
+    return out;
+  } finally {
+    if (!ok && track.r.phase !== "done") track.drop();
+    claim();
+  }
+}
+
+/**
+ * Resume the last headless run of `rawName` (claude --resume <its session id>) with `prompt`, as a new run of that name; same
+ * gate and files as a new run. `own`: the folder of the run whose supervisor resumes it (after the usage limit).
+ * Exit codes: 2 no headless run, or no session id to resume · 5 the run is alive · and those of session open --headless.
+ */
+export async function resumeHeadless(c: Config, rawName: string, prompt: string, why: ResumeWhy, o: OpenOptions, d: HeadlessDeps = realHeadless, own?: string): Promise<string[]> {
+  const name = labelName(c, rawName);
+  const prev = runOf(c, name) ?? fail(`${name} has no headless run to resume (vixtab session open ${name} --headless starts one)`, 2);
+  if (prev.alive && prev.dir !== own) {
+    console.log(`${headlessLine(prev, name)} existing=yes`);
+    fail(`the headless run of ${name} is alive (${prev.state}, pid ${prev.pid ?? "?"}): it is resumed only once it has ended (vixtab session close ${name} stops it)`, 5);
+  }
+  if (!prev.sessionId) fail(`the last headless run of ${name} (run ${prev.run}, ${prev.state}) has no session id from claude: nothing to resume (vixtab session open ${name} --headless starts a new session)`, 2);
+  return openHeadless(c, name, o, d, { prev, prompt, why, own });
+}
+
+/** The options of a resume that a command other than session resume starts (ticket answer, claim --takeover). */
+export const resumeOptions = (c: Config, o: Partial<OpenOptions> = {}): OpenOptions => ({
+  cwd: c.repo, model: undefined, focus: false, here: false, trust: false, gate: true, waitMs: 600_000, gateWaitMs: 0, timings: false,
+  say: (l) => console.error(l), ...o,
+});
+
+/**
+ * The last headless run of `name` when that was the name's last session: no tab with its label opened since the run started
+ * (the tab history). Null when it never ran headless, or a tab took over.
+ */
+export function lastSessionHeadless(c: Config, name: string, events = readTabLog()): Run | null {
+  const r = runOf(c, name);
+  if (!r) return null;
+  const tab = [...latestOpens(events).values()].some((o) => o.label === r.meta.label && o.at > r.meta.at);
+  return tab ? null : r;
+}
+
+/**
+ * The supervisor's hook for a run that stopped at the usage limit: wait as vixtab usage wait does until it has reset (or a
+ * session close), then resume the run with the config it was opened with, through the gate (--wait-gate 900 s).
+ */
+async function resumeAfterUsage(u: UsageStop): Promise<UsageOutcome> {
+  const say = (l: string) => console.error(`${new Date().toISOString()} ${l}`); // supervisor.log
+  say(`stopped at the usage limit: ${u.text}`);
+  const below = await waitBelowLimit({ limit: usageLimit(), everyMs: 300_000, seed: u.resetsAt ? [u.resetsAt] : [], stopped: u.stopped, say });
+  if (below === null) return { stopped: true };
+  say(below);
+  const c = u.meta.config ?? loadConfig(u.meta.cwd);
+  const lines = await resumeHeadless(c, u.meta.name, resumePrompt(c, u.meta.name, "usage"), "usage", resumeOptions(c, { gateWaitMs: 900_000, say }), realHeadless, u.dir);
+  say(lines.join("\n"));
+  return { resumedAs: runOf(c, u.meta.name)?.run ?? (u.meta.run ?? 1) + 1 };
 }
 
 /** A failure that every other name of the batch would hit too: stop opening. */
@@ -529,11 +805,31 @@ export async function openMany(c: Config, names: string[], o: OpenOptions, paral
 
 /** argv with "--wait-gate 900" turned into "--wait-gate=900" (the flag takes an optional number). */
 export const joinOptional = (argv: string[]) => argv.flatMap((x, i) => (x === "--wait-gate" && /^\d+$/.test(argv[i + 1] ?? "") ? [`--wait-gate=${argv[i + 1]}`] : i > 0 && argv[i - 1] === "--wait-gate" && /^\d+$/.test(x) ? [] : [x]));
+/** --max-minutes / --max-turns: a number > 0 (a whole one with `whole`), or undefined when the flag is absent. */
+function positive(a: ReturnType<typeof parseArgs>, k: string, whole: boolean): number | undefined {
+  if (!has(a, k)) return undefined;
+  const v = str(a, k), n = Number(v);
+  if (v === undefined || !(n > 0) || (whole && !Number.isInteger(n))) fail(`--${k}: ${whole ? "a whole number" : "a number"} > 0, not "${v ?? ""}"`, 2);
+  return n;
+}
 const seconds = (v: string | undefined, dflt: number, what: string) => {
   if (v === undefined) return dflt;
   if (!/^\d+(\.\d+)?$/.test(v)) fail(`${what}: a number of seconds, not "${v}"`, 2);
   return Number(v) * 1000;
 };
+
+/** The options of session open and session resume, from their flags. */
+function openOptions(c: Config, a: ReturnType<typeof parseArgs>, cwd: string): OpenOptions {
+  const wg = a.flags["wait-gate"];
+  return {
+    cwd, prompt: str(a, "prompt"), model: modelArg(a), focus: has(a, "focus"), here: has(a, "here"), trust: has(a, "trust"),
+    gate: !has(a, "no-gate"), waitMs: seconds(str(a, "wait"), 600_000, "--wait"),
+    gateWaitMs: wg === undefined ? 0 : wg === true ? 900_000 : seconds(wg, 0, "--wait-gate"), timings: has(a, "timings"),
+    say: (l) => console.error(l),
+    maxMinutes: positive(a, "max-minutes", false), maxTurns: positive(a, "max-turns", true),
+    permissionMode: has(a, "permission-mode") ? (str(a, "permission-mode") ?? fail("--permission-mode: a mode (default, acceptEdits, plan, bypassPermissions…)", 2)) : undefined,
+  };
+}
 
 function queueReport(c: Config): string[] {
   const L = locksOf(c), now = Date.now(), out: string[] = [];
@@ -556,12 +852,18 @@ function queueReport(c: Config): string[] {
 
 export async function session(argv: string[]): Promise<void> {
   const [action, ...rest] = argv;
-  const a = parseArgs(joinOptional(rest), ["cwd", "prompt", "model", "wait", "parallel"]);
+  const a = parseArgs(joinOptional(rest), ["cwd", "prompt", "model", "wait", "parallel", "max-minutes", "max-turns", "permission-mode", "label", "id"]);
   switch (action) {
+    case "_run": // the supervisor of a headless run (started by session open --headless)
+      process.exitCode = await supervise(a._[0] ?? fail("usage: vixtab session _run <run folder>", 2), { onUsage: resumeAfterUsage });
+      return;
     case "count": {
       const c = loadConfig();
       const g = await gate(c);
       console.log(`${g.line} open: ${g.missing.length ? "no — " + g.missing.join("; ") : "yes"}`);
+      const hl = liveRuns(c);
+      console.log(`headless runs: ${hl.length}${c.headless.max > 0 ? `/${c.headless.max}` : ""}`);
+      for (const r of hl) console.log(`headless=${r.meta.label} pid=${r.pid ?? "-"} model=${r.meta.model ?? "default"} started=${clock(r.meta.at)} state=${r.state}`);
       const me = callerWindow();
       const ws = windows(), cs = census(ws);
       for (const w of ws) {
@@ -575,11 +877,34 @@ export async function session(argv: string[]): Promise<void> {
     }
     case "list": {
       const c = loadConfig();
-      for (const s of liveSessionsUnder([c.repo, c.home])) console.log(`${String(s.pid).padEnd(8)} ${(s.name ?? "?").padEnd(26)} ${s.sessionId} ${s.entrypoint ?? ""} ${native(s.cwd)}`);
+      const runs = shownRuns(c), hpids = new Set(runs.filter((r) => r.alive).map((r) => r.pid));
+      for (const s of liveSessionsUnder([c.repo, c.home])) if (!hpids.has(s.pid)) console.log(`${String(s.pid).padEnd(8)} ${(s.name ?? "?").padEnd(26)} ${s.sessionId} ${s.entrypoint ?? ""} ${native(s.cwd)}`);
+      for (const r of runs) console.log(runRow(r));
       return;
     }
     case "queue": {
       for (const l of queueReport(loadConfig())) console.log(l);
+      return;
+    }
+    case "resume": {
+      const c = loadConfig();
+      const raw = a._[0] ?? fail("usage: vixtab session resume <name> [--prompt TEXT]", 2);
+      if (a._.length > 1) fail("session resume takes one name", 2);
+      if (has(a, "cwd")) fail("--cwd: a resumed run works in the folder of the session it continues", 2);
+      const o = openOptions(c, a, c.repo);
+      const prompt = o.prompt?.trim() ? `${o.prompt.trim()}
+` : resumePrompt(c, labelName(c, raw), "resume");
+      for (const l of await resumeHeadless(c, raw, prompt, "resume", o)) console.log(l);
+      return;
+    }
+    case "import": {
+      const file = a._[0], folder = str(a, "cwd"), label = str(a, "label");
+      if (!file || !folder || !label) fail("usage: vixtab session import <file.jsonl[.gz]> --cwd <folder> --label <label> [--id <uuid>]", 2);
+      const dir = norm(resolve(folder));
+      if (!existsSync(dir) || !statSync(dir).isDirectory()) fail(`no such folder: ${native(dir)}`, 2);
+      const r = importTranscript(readTranscript(resolve(file)), dir, label, str(a, "id"));
+      console.log(`session=${r.id} file=${native(r.file)} model=${r.model ?? "unknown"} lines=${r.kept}`);
+      console.log(`from: session ${r.fromId ?? "?"} in ${r.fromCwd ?? "?"} — left out: ${droppedLine(r.dropped)}`);
       return;
     }
     case "open": {
@@ -587,25 +912,30 @@ export async function session(argv: string[]): Promise<void> {
       if (!a._.length) fail("usage: vixtab session open <name> [<name>…]", 2);
       const cwd = norm(str(a, "cwd") ?? c.repo);
       if (!existsSync(cwd)) fail(`no such folder: ${cwd}`, 2);
-      const wg = a.flags["wait-gate"];
-      const o: OpenOptions = {
-        cwd, prompt: str(a, "prompt"), model: modelArg(a), focus: has(a, "focus"), here: has(a, "here"), trust: has(a, "trust"),
-        gate: !has(a, "no-gate"), waitMs: seconds(str(a, "wait"), 600_000, "--wait"),
-        gateWaitMs: wg === undefined ? 0 : wg === true ? 900_000 : seconds(wg, 0, "--wait-gate"), timings: has(a, "timings"),
-        say: (l) => console.error(l),
-      };
+      const headless = has(a, "headless");
+      const extra = ["max-minutes", "max-turns", "permission-mode"].filter((k) => has(a, k));
+      if (!headless && extra.length) fail(`--${extra[0]} goes with --headless`, 2);
+      const o = openOptions(c, a, cwd);
+      const open = headless ? (cc: Config, n: string, oo: OpenOptions) => openHeadless(cc, n, oo) : openOne;
       if (a._.length === 1) {
-        for (const l of await openOne(c, a._[0], o)) console.log(l);
+        for (const l of await open(c, a._[0], o)) console.log(l);
         return;
       }
       const parallel = Number(str(a, "parallel") ?? 3);
       if (!Number.isInteger(parallel) || parallel < 1) fail("--parallel: a whole number ≥ 1", 2);
-      process.exitCode = await openMany(c, a._, o, parallel);
+      process.exitCode = await openMany(c, a._, o, parallel, open);
       return;
     }
     case "close": {
       const c = loadConfig();
       const name = labelName(c, a._[0] ?? fail("usage: vixtab session close <name> [<pid>]", 2));
+      // A headless run of that name: stopped by its recorded pid (its process group / job object), never searched for.
+      const run = runOf(c, name);
+      if (run?.alive) {
+        const end = await stopRun(run);
+        if (!end) fail(`NOT CLOSED: the headless run of ${name} (pid ${run.pid ?? "?"}) still runs after 30 s`, 2);
+        return void console.log(`Closed the headless run of ${name} (pid ${run.pid ?? "?"} exited: ${end.reason}, code ${end.code}).`);
+      }
       const pid = Number(a._[1] ?? 0);
       const log = readTabLog();
       // The tab may live in the orchestrator's window or in any ticket window — of THIS project only: another project may

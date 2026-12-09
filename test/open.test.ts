@@ -9,6 +9,7 @@ import {
   type OpenDeps, type OpenOptions, type OpenRecord, RESERVE_MS, joinOptional, labelKey, openMany, openOne, openRecords, opensDir, recentTimings,
 } from "../src/commands/session.ts";
 import type { Config } from "../src/core/config.ts";
+import { readEvents } from "../src/core/events.ts";
 import { locksOf } from "../src/core/mainline.ts";
 import type { TabEvent } from "../src/core/tabs.ts";
 import { VixError } from "../src/core/util.ts";
@@ -84,6 +85,10 @@ describe("what waits for what", () => {
     expect(f.reservedSeen).toEqual([0, 1, 2]);
     for (const [i, n] of ["alpha", "beta", "gamma"].entries()) expect(out[i][0]).toMatch(new RegExp(`^session=[0-9a-f-]{36} name=\\S+ pid=${process.pid} label=TS-${n} .* model=default$`));
     expect(f.logged.map((e) => e.ev === "open" && Object.keys(e.ms ?? {}))).toEqual(Array(3).fill(["check", "queue", "gate", "window", "create", "open", "cli", "total"]));
+    // One session_started event per tab, seq 1, 2, 3 in the order they opened.
+    const ev = readEvents(c.home);
+    expect(ev.map((e) => e.seq)).toEqual([1, 2, 3]);
+    expect(ev.map((e) => [e.type, e.id, e.mode, e.model, e.label]).sort()).toEqual(["alpha", "beta", "gamma"].map((n) => ["session_started", n, "tab", "default", `TS-${n}`]));
     // Done: still reserved for RESERVE_MS (the tab's CLI takes its RAM over a while), no longer in flight.
     expect(openRecords(c).map((r) => [r.phase, r.reserved])).toEqual(Array(3).fill(["done", true]));
     expect(openRecords(c, Date.now() + RESERVE_MS + 1)).toEqual([]);

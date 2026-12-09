@@ -7,18 +7,24 @@ import { parseRows } from "../core/board.ts";
 import { boardDir, isLegacy, legacyNotice, readBoardFile, syncBoard } from "../core/boardstore.ts";
 import { EXTENSION_ID, LEGACY_EXTENSION_ID, callerWindow, windows } from "../core/bridge.ts";
 import { type Config, findRepo, loadConfig, mainRef } from "../core/config.ts";
+import { checkLine, headlessChecks, isHeadless } from "../core/headless.ts";
+import { heavySlotLines, heavySlots, machineLocksDir } from "../core/heavy.ts";
 import { currentScope, globalSkillsDir, projectSkillsDir, savedScope, skillsStatus, type SkillState } from "../core/skills.ts";
 import { escapeRe, native } from "../core/util.ts";
 import { platform } from "../platform/index.ts";
 import { VERSION } from "../version.ts";
 import { BIN_DIR } from "./setup.ts";
 
-export const HELP = `vixtab status [--json] [--offline]
+export const HELP = `vixtab status [--json] [--offline] [--headless]
 
 Run inside a project. Tells whether its Claude Code sessions can use VixTab, and every version involved:
 the vixtab CLI (this program and ~/.vixtab/bin), the VS Code extension (installed, and what each open window runs — a window
-keeps the version it started with until it is reopened), the skills (scope, copies, the version stamped in each), and the board.
---offline: do not fetch the main branch (a legacy board on it is read from what is already fetched).`;
+keeps the version it started with until it is reopened), the skills (scope, copies, the version stamped in each), the board,
+and the heavy slots of the machine (vixtab heavy --show: the project of each run that holds one).
+--offline: do not fetch the main branch (a legacy board on it is read from what is already fetched).
+--headless (chosen automatically when no VS Code is installed): a runner without VS Code. No extension or tab lines; instead
+the checks of vixtab doctor --headless (claude CLI or VIXTAB_CLAUDE_BIN wrapper, login, board and worktree folders, remote,
+heavy cap). Exit code 1 when one of them fails.`;
 
 const cmp = (a: string, b: string) => {
   const x = a.split(".").map(Number), y = b.split(".").map(Number);
@@ -99,6 +105,7 @@ export async function status(argv: string[]): Promise<void> {
     }
   }
   const cli = installedCliVersion();
+  if (isHeadless(a)) return headlessStatus(a, repo, c, cli, board);
   const ext = installedExtensionVersions();
   const legacy = installedExtensionVersions(LEGACY_EXTENSION_ID);
   const me = callerWindow();
@@ -116,6 +123,7 @@ export async function status(argv: string[]): Promise<void> {
     },
     skills: { scope, scopeSaved: !!savedScope(), seenBy: skillsHere, version: usedVersion, global: describe(global), project: repo ? describe(project) : null },
     board,
+    heavy: heavyJson(),
   };
   if (has(a, "json")) return void console.log(JSON.stringify(out, null, 1));
 
@@ -136,5 +144,37 @@ export async function status(argv: string[]): Promise<void> {
   const where = board.kind === "legacy" ? `${board.path} on ${mainRef(c!)}` : `${native(boardDir(c!))} (private)`;
   console.log(`  board      ${board.state === "ok" ? `${where}: ${board.total} ticket(s), ${board.open} not done` : board.state === "none" ? "none (create one: vixtab init, or let the orchestrator do it)" : "—"}`);
   if (board.warning) console.log(`             Warning: ${board.warning}`);
+  console.log(heavyLine());
   if (!skillsHere) console.log(`Enable it: click VixTab in the status bar of this repository, or run ${scope === "global" ? "vixtab setup" : "vixtab skills install"}.`);
 }
+
+/** status --headless: the CLI, the board, and the headless checks (no extension, window or skills lines). */
+async function headlessStatus(a: ReturnType<typeof parseArgs>, repo: string | null, c: Config | null, cli: string | null, board: { state: string; kind?: string; total?: number; open?: number; warning?: string }): Promise<void> {
+  const checks = await headlessChecks(c, { fetch: !has(a, "offline") });
+  const bad = checks.filter((x) => x.status === "FAIL").length;
+  process.exitCode = bad ? 1 : 0;
+  const path = native(join(BIN_DIR, `vixtab${platform.exeSuffix}`));
+  if (has(a, "json")) return void console.log(JSON.stringify({ project: repo, headless: true, ready: !bad, cli: { thisProgram: VERSION, installed: cli, path }, board, heavy: heavyJson(), checks }, null, 1));
+  console.log(
+    repo
+      ? `VixTab in ${native(repo)} (headless, no VS Code): ${bad ? `NOT READY, ${bad} check(s) failed` : "ready"}`
+      : `${native(process.cwd())} is not a git repository: VixTab needs one.`,
+  );
+  console.log(`  CLI        ${cli ? `v${cli}` : "not installed"} (${path})${cli !== VERSION ? `; this program v${VERSION}` : ""}`);
+  if (c) {
+    const where = board.kind === "legacy" ? `${c.board}/README.md on ${mainRef(c)}` : `${native(boardDir(c))} (private)`;
+    console.log(`  board      ${board.state === "ok" ? `${where}: ${board.total} ticket(s), ${board.open} not done` : board.state === "none" ? "none (create one: vixtab init)" : "—"}`);
+  }
+  console.log(heavyLine());
+  for (const x of checks) console.log(checkLine(x).replace(/^/gm, "  "));
+}
+
+/** The machine's heavy slots (shared by every project): who holds one, from which project. */
+const heavyJson = () => ({
+  dir: native(machineLocksDir()),
+  slots: heavySlots().map((h) => ({ name: h.name, project: h.project || null, pid: h.owner.pid, since: h.owner.at, capMB: h.capMB, command: h.command })),
+});
+const heavyLine = () => {
+  const [head, ...rest] = heavySlotLines();
+  return [`  heavy      ${head.replace(/^heavy slots of this machine/, "machine slots")}`, ...rest.map((l) => `           ${l}`)].join("\n");
+};

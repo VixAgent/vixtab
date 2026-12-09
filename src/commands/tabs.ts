@@ -5,12 +5,13 @@ import { join } from "node:path";
 import { has, parseArgs } from "../core/args.ts";
 import { CACHE, windows } from "../core/bridge.ts";
 import { registry, type SessionEntry } from "../core/claude.ts";
-import { loadConfig } from "../core/config.ts";
+import { type Config, loadConfig } from "../core/config.ts";
+import { shownRuns } from "../core/headless-runs.ts";
 import { alive, ancestors } from "../core/proc.ts";
 import { measure } from "../core/resources.ts";
 import {
-  buildOverview, type Busiest, emptyState, formatOverview, type Gate, goneEvents, type Load, logTab, parseCodeStatus, projectResolver, readTabLog, type Session,
-  type TabState,
+  buildOverview, type Busiest, emptyState, formatOverview, type Gate, goneEvents, type HeadlessRow, type Load, logTab, parseCodeStatus, projectResolver, readTabLog,
+  type Session, type TabState,
 } from "../core/tabs.ts";
 import { platform } from "../platform/index.ts";
 import { IS_WIN } from "../core/util.ts";
@@ -20,8 +21,10 @@ export const HELP = `vixtab tabs — every Claude Code tab on this machine, by V
 
   tabs [--json] [--load]   a summary (tabs, busy / idle / asking, windows, free RAM and CPU from the resource gate, can a new
                            tab open), then each VS Code window running VixTab with its Claude tabs: label, busy or idle and for
-                           how long, the ticket's status for ticket tabs, the model VixTab opened it on. Then "Finished and
-                           closed": the tabs VixTab opened that have closed since, newest first (last 50).
+                           how long, the ticket's status for ticket tabs, the model VixTab opened it on. Then the headless
+                           runs of the project it runs in (session open --headless: label, state, pid, start, model; the
+                           running ones and the last 10 that ended). Then "Finished and closed": the tabs VixTab opened
+                           that have closed since, newest first (last 50).
                            --load adds each window's renderer load (busiest thread, from \`code --status\`; it samples for a
                            few seconds; ≥ ~90 % = that window's tabs lag). --json is what the VS Code panel reads.
                            Windows without the VixTab extension are not listed (their tabs are only counted).
@@ -46,12 +49,16 @@ function writeState(s: TabState) {
   } catch {}
 }
 
-/** The resource gate of the project we run in (its limits, its recent opens); outside a project only RAM and CPU. */
-async function measureGate(): Promise<Gate> {
-  let c = null;
+const projectConfig = (): Config | null => {
   try {
-    c = loadConfig();
-  } catch {}
+    return loadConfig();
+  } catch {
+    return null;
+  }
+};
+
+/** The resource gate of the project we run in (its limits, its recent opens); outside a project only RAM and CPU. */
+async function measureGate(c: Config | null): Promise<Gate> {
   const g = c ? await sessionGate(c) : await measure({ minFreeMB: 0, maxCommit: 1, maxCpu: 1 });
   return { open: c ? !g.missing.length : null, missing: c ? g.missing : [], line: g.line, freeMB: g.freeMB, cpuPct: Math.round(g.cpu * 100) };
 }
@@ -78,6 +85,14 @@ async function windowLoads(): Promise<{ loads: Map<number, Load>; busiest: Busie
       p?.kill();
     } catch {}
   }
+}
+
+/** The project's headless runs: alive ones, then the last 10 that ended. */
+function headlessRows(c: Config, project: ReturnType<typeof projectResolver>): HeadlessRow[] {
+  return shownRuns(c).map((r) => ({
+    label: r.meta.label, name: r.name, pid: r.pid, sessionId: r.sessionId ?? r.meta.sessionId, model: r.meta.model, startedAt: r.meta.at, cwd: r.meta.cwd,
+    alive: r.alive, state: r.state, endedAt: r.exit?.at ?? null, ticket: project(c.repo).ticket(r.meta.label),
+  }));
 }
 
 export async function overview(o: { load?: boolean } = {}) {
@@ -111,12 +126,14 @@ export async function overview(o: { load?: boolean } = {}) {
   for (const e of gone) logTab(e);
   if (gone.length) events = readTabLog();
 
-  if (o.load || !st.gate || now - st.gate.at > 20_000) st.gate = { ...(await measureGate()), at: now };
+  const c = projectConfig();
+  if (o.load || !st.gate || now - st.gate.at > 20_000) st.gate = { ...(await measureGate(c)), at: now };
   const { at: _, ...gate } = st.gate;
   const loads = o.load ? await windowLoads() : null;
+  const project = projectResolver();
   const view = buildOverview({
-    now, sessions, windows: wins, windowOf: (pid) => st.win[pid]?.win ?? 0, events, project: projectResolver(), gate,
-    loads: loads?.loads ?? null, busiest: loads?.busiest ?? null,
+    now, sessions, windows: wins, windowOf: (pid) => st.win[pid]?.win ?? 0, events, project, gate,
+    loads: loads?.loads ?? null, busiest: loads?.busiest ?? null, headless: c ? headlessRows(c, project) : [],
   });
   if (o.load && !loads) view.summary.loadMeasured = false;
 

@@ -61,6 +61,9 @@ export function fail(message: string, code = 1): never {
   throw new VixError(message, code);
 }
 
+/** File-name form of a name or label: letters, digits, . _ - kept, anything else as _<hex>. */
+export const fileKey = (s: string) => s.replace(/[^A-Za-z0-9_.-]/g, (ch) => `_${ch.codePointAt(0)!.toString(16)}`);
+
 export const nowIso = () => new Date().toISOString().replace(/\.\d+Z$/, "Z");
 export const today = () => new Date().toISOString().slice(0, 10);
 export const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -77,6 +80,32 @@ export function parseSizeMB(s: string | number | undefined, fallback: number): n
   return Math.round(u === "G" ? n * 1024 : u === "K" ? n / 1024 : n);
 }
 export const fmtMB = (mb: number) => (mb >= 10240 ? `${(mb / 1024).toFixed(0)}G` : mb >= 1024 ? `${(mb / 1024).toFixed(1)}G` : `${mb}M`);
+/** A size in bytes: "0", "12K", "340M", "1.5G". */
+export const fmtBytes = (b: number) => (b <= 0 ? "0" : b < 1048576 ? `${Math.ceil(b / 1024)}K` : fmtMB(Math.round(b / 1048576)));
+
+/**
+ * Parse a duration into seconds: a number of seconds (900, "900"), or hours, minutes and seconds ("45m", "2h", "900s",
+ * "1h30m"). null when it is none of these (negative, empty, another unit).
+ */
+export function parseDurationSec(s: string | number): number | null {
+  if (typeof s === "number") return Number.isFinite(s) && s >= 0 ? Math.round(s) : null;
+  const t = s.trim().toLowerCase();
+  if (/^\d+(\.\d+)?$/.test(t)) return Math.round(Number(t));
+  const m = /^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?$/.exec(t);
+  if (!t || !m) return null;
+  return Math.round(Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0));
+}
+/** Seconds as a duration for people: 4s, 12m04s, 1h02m03s. */
+export function fmtSec(sec: number): string {
+  const s = Math.max(0, Math.round(sec)), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  const p = (x: number) => String(x).padStart(2, "0");
+  return h ? `${h}h${p(m)}m${p(r)}s` : m ? `${m}m${p(r)}s` : `${r}s`;
+}
+/** A configured duration in its shortest form: 30m, 1h30m, 45s, 2h. */
+export function fmtLimit(sec: number): string {
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), r = sec % 60;
+  return `${h ? `${h}h` : ""}${m ? `${m}m` : ""}${r || (!h && !m) ? `${r}s` : ""}`;
+}
 
 /** Windows reserved device names (CON, NUL, COM1…) cannot be file names on NTFS, whatever the extension or case. */
 export const isReservedName = (name: string) => /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$/i.test(name);

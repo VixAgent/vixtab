@@ -17,6 +17,7 @@ const env: Record<string, string> = {
   GIT_CONFIG_NOSYSTEM: "1",
   CLAUDE_CONFIG_DIR: join(root, "claude"),
   VIXTAB_PREFS: join(root, "prefs", "config.json"),
+  VIXTAB_MERGE_HEAVY: "0", // merges start their tests without a heavy slot of the machine (merge-heavy.test.ts tests those)
 };
 delete env.VIXTAB_HOME;
 delete env.VIXTAB_REPO;
@@ -280,4 +281,100 @@ describe("board migrate --keep-on-main, then without it", () => {
     git(P, "fetch", "-q", "origin");
     expect(git(P, "ls-tree", "-r", "--name-only", "origin/main")).toBe("README.md\n");
   }, 60_000);
+});
+
+describe("ids and branches from an outside system", () => {
+  const P = project("outside");
+  const home = `${P}.vixtab`, B = join(home, "board");
+  /** A branch on origin only (no local branch, no remote-tracking ref here) with one commit on top of `base`; returns its sha. */
+  const remoteOnly = (branch: string, base: string, file: string) => {
+    git(P, "checkout", "-q", "-b", branch, base);
+    writeFileSync(join(P, file), `${file}\n`);
+    git(P, "add", file);
+    git(P, "commit", "-q", "-m", `work on ${branch}`);
+    const sha = git(P, "rev-parse", "HEAD").trim();
+    git(P, "push", "-q", "origin", branch);
+    git(P, "checkout", "-q", "main");
+    git(P, "branch", "-q", "-D", branch);
+    git(P, "update-ref", "-d", `refs/remotes/origin/${branch}`);
+    return sha;
+  };
+
+  test("new --id keeps the id; the same id again exits 5; the own numbering goes on", () => {
+    expect(vt(P, "init").code).toBe(0);
+    expect(vt(P, "ticket", "new", "First").out).toMatch(/^id=T-001 /m);
+    const n = vt(P, "ticket", "new", "Job twelve", "--id", "JOB-12");
+    expect(n.code).toBe(0);
+    expect(n.out).toMatch(/^id=JOB-12 file=.*JOB-12-job-twelve\.md$/m);
+    expect(readFileSync(join(B, "JOB-12-job-twelve.md"), "utf8")).toStartWith("# JOB-12: Job twelve\n");
+    const again = vt(P, "ticket", "new", "Again", "--id", "JOB-12");
+    expect(again.code).toBe(5);
+    expect(again.err).toContain("JOB-12 already exists");
+    expect(vt(P, "ticket", "new", "Bad", "--id", "job-12").code).toBe(2);
+    expect(vt(P, "ticket", "new", "Second", "--after", "JOB-12").out).toMatch(/^id=T-002 /m);
+    const list = JSON.parse(vt(P, "ticket", "list", "--json").out);
+    expect(list.map((t: any) => [t.id, t.after])).toEqual([["T-001", []], ["JOB-12", []], ["T-002", ["JOB-12"]]]);
+    expect(vt(P, "ticket", "list").out).toMatch(/^JOB-12 +☐ TODO +— +Job twelve$/m);
+    expect(vt(P, "ticket", "show", "JOB-12").out).toContain("# JOB-12: Job twelve");
+  }, 60_000);
+
+  test("claim --branch --from: the worktree is on that branch from that ref; merge, done and release use the branch", () => {
+    const dev = remoteOnly("dev", "main", "dev.txt");
+    const r = vt(P, "ticket", "claim", "JOB-12", "--as", "runner", "--branch", "job/abc-12", "--from", "origin/dev");
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("(branch job/abc-12, from origin/dev)");
+    const W = join(home, "wt-JOB-12");
+    expect(git(W, "symbolic-ref", "--short", "HEAD").trim()).toBe("job/abc-12");
+    expect(git(W, "rev-parse", "HEAD").trim()).toBe(dev);
+    expect(JSON.parse(readFileSync(join(home, "locks", "tickets", "JOB-12", "claim.json"), "utf8")).branch).toBe("job/abc-12");
+    expect(readFileSync(join(B, "JOB-12-job-twelve.md"), "utf8")).toContain("branch `job/abc-12`");
+    expect(readFileSync(join(W, ".vixtab.env"), "utf8")).toContain('VIXTAB_TICKET="JOB-12"');
+    expect(JSON.parse(vt(P, "ticket", "list", "--json").out)[1]).toMatchObject({ id: "JOB-12", status: "⏳ DOING (runner)", holder: "runner" });
+    const moved = vt(P, "ticket", "claim", "JOB-12", "--takeover", "--branch", "other");
+    expect(moved.code).toBe(2);
+    expect(moved.err).toContain("is on branch job/abc-12");
+
+    writeFileSync(join(W, "job.txt"), "job\n");
+    git(W, "add", "job.txt");
+    git(W, "commit", "-q", "-m", "job work");
+    expect(vt(P, "ticket", "merge", "JOB-12", "--", "git", "--version").code).toBe(0);
+    git(P, "fetch", "-q", "origin");
+    expect(git(P, "log", "--format=%s", "origin/main").trim().split("\n")).toEqual(["job work", "work on dev", "initial"]);
+    const tf = join(B, "JOB-12-job-twelve.md");
+    writeFileSync(tf, readFileSync(tf, "utf8").replace("_(the session that works on this ticket fills this in: commits, tests run, notes)_", "Done."));
+    const d = vt(P, "ticket", "done", "JOB-12");
+    expect(d.code).toBe(0);
+    expect(d.out).toContain("Removed worktree and branch job/abc-12.");
+    expect(existsSync(W)).toBe(false);
+    expect(git(P, "branch", "--list", "job/abc-12")).toBe("");
+    expect(JSON.parse(vt(P, "ticket", "list", "--json").out)[1].status).toBe("✅ DONE (runner)");
+  }, 120_000);
+
+  test("a branch the remote already has: the worktree continues it; own ids keep vixtab/<id> from main", () => {
+    const old = remoteOnly("job/old-7", "main", "old.txt");
+    expect(vt(P, "ticket", "new", "Job seven", "--id", "JOB-7").code).toBe(0);
+    const r = vt(P, "ticket", "claim", "JOB-7", "--branch", "job/old-7", "--from", "origin/main");
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("(branch job/old-7, from origin/job/old-7)");
+    expect(git(join(home, "wt-JOB-7"), "rev-parse", "HEAD").trim()).toBe(old);
+    for (const bad of [["--branch", "main"], ["--branch", "a..b"], ["--from", "no-such-ref"]]) {
+      const x = vt(P, "ticket", "claim", "T-001", ...bad);
+      expect(x.code).toBe(2);
+      expect(existsSync(join(home, "locks", "tickets", "T-001"))).toBe(false); // nothing stays locked
+    }
+    const own = vt(P, "ticket", "claim", "T-001");
+    expect(own.code).toBe(0);
+    expect(own.out).toContain("(branch vixtab/T-001, from origin/main)");
+    expect(vt(P, "ticket", "overlap").out).toMatch(/^T-001: 0 file\(s\)\nJOB-7: 1 file\(s\)$/m);
+    expect(vt(P, "ticket", "release", "T-001").out).toContain("Removed worktree and branch vixtab/T-001.");
+    expect(vt(P, "ticket", "release", "JOB-7").out).toContain("has unmerged work — kept");
+    // The kept worktree is continued with --takeover, on its own branch (its claim, and the record of the branch, are gone).
+    expect(vt(P, "ticket", "claim", "JOB-7").code).toBe(5);
+    expect(existsSync(join(home, "locks", "tickets", "JOB-7"))).toBe(false);
+    const again = vt(P, "ticket", "claim", "JOB-7", "--takeover", "--as", "next");
+    expect(again.code).toBe(0);
+    expect(again.out).toContain("Took over JOB-7 for next.");
+    expect(again.out).toContain("(branch job/old-7)");
+    expect(JSON.parse(readFileSync(join(home, "locks", "tickets", "JOB-7", "claim.json"), "utf8")).branch).toBe("job/old-7");
+  }, 120_000);
 });

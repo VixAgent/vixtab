@@ -3,7 +3,7 @@
   "publisher": "vixagent",
   "displayName": "VixTab — parallel Claude Code tabs",
   "description": "Orchestrate many Claude Code sessions on one repo: one fresh, labeled tab per ticket in its own column, conflict-free merges, context-saving orchestration.",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "license": "MIT",
   "icon": "icon.png",
   "author": "phanthaitrung",
@@ -30,7 +30,12 @@
       { "command": "vixtab.showTicket", "title": "Show ticket", "category": "VixTab" },
       { "command": "vixtab.showUsage", "title": "Show Claude usage (5-hour session, week)", "category": "VixTab" },
       { "command": "vixtab.clearClosedTabs", "title": "Clear finished and closed tabs", "category": "VixTab", "icon": "$(clear-all)" },
-      { "command": "vixtab.openSettings", "title": "Settings", "category": "VixTab", "icon": "$(gear)" }
+      { "command": "vixtab.openSettings", "title": "Settings", "category": "VixTab", "icon": "$(gear)" },
+      { "command": "vixtab.remoteOpen", "title": "Open remote job result", "shortTitle": "Open result", "category": "VixTab", "icon": "$(folder-opened)" },
+      { "command": "vixtab.remoteWeb", "title": "Open remote job on the web", "shortTitle": "Open on the web", "category": "VixTab", "icon": "$(globe)" },
+      { "command": "vixtab.remoteLog", "title": "Show remote job log", "shortTitle": "Show log", "category": "VixTab", "icon": "$(output)" },
+      { "command": "vixtab.remoteAccept", "title": "Open a remote job offered to run here", "shortTitle": "Open", "category": "VixTab", "icon": "$(play)" },
+      { "command": "vixtab.remoteDecline", "title": "Decline a remote job offered to run here", "shortTitle": "Decline", "category": "VixTab", "icon": "$(close)" }
     ],
     "viewsContainers": {
       "activitybar": [{ "id": "vixtab", "title": "VixTab", "icon": "media/vixtab-activity.svg" }]
@@ -46,7 +51,19 @@
       ],
       "view/item/context": [
         { "command": "vixtab.clearClosedTabs", "when": "view == vixtab.panel && viewItem == vixtab.closedTabs", "group": "inline" },
-        { "command": "vixtab.clearClosedTabs", "when": "view == vixtab.panel && viewItem == vixtab.closedTabs" }
+        { "command": "vixtab.clearClosedTabs", "when": "view == vixtab.panel && viewItem == vixtab.closedTabs" },
+        { "command": "vixtab.remoteOpen", "when": "view == vixtab.panel && viewItem =~ /^vixtab[.]remoteJob/", "group": "inline@1" },
+        { "command": "vixtab.remoteLog", "when": "view == vixtab.panel && viewItem =~ /^vixtab[.]remoteJob/", "group": "inline@2" },
+        { "command": "vixtab.remoteWeb", "when": "view == vixtab.panel && viewItem == vixtab.remoteJob.web", "group": "inline@3" },
+        { "command": "vixtab.remoteOpen", "when": "view == vixtab.panel && viewItem =~ /^vixtab[.]remoteJob/", "group": "remote@1" },
+        { "command": "vixtab.remoteWeb", "when": "view == vixtab.panel && viewItem == vixtab.remoteJob.web", "group": "remote@2" },
+        { "command": "vixtab.remoteLog", "when": "view == vixtab.panel && viewItem =~ /^vixtab[.]remoteJob/", "group": "remote@3" },
+        { "command": "vixtab.remoteAccept", "when": "view == vixtab.panel && viewItem =~ /^vixtab[.]remoteOffer/", "group": "inline@1" },
+        { "command": "vixtab.remoteDecline", "when": "view == vixtab.panel && viewItem =~ /^vixtab[.]remoteOffer/", "group": "inline@2" },
+        { "command": "vixtab.remoteWeb", "when": "view == vixtab.panel && viewItem == vixtab.remoteOffer.web", "group": "inline@3" },
+        { "command": "vixtab.remoteAccept", "when": "view == vixtab.panel && viewItem =~ /^vixtab[.]remoteOffer/", "group": "offer@1" },
+        { "command": "vixtab.remoteDecline", "when": "view == vixtab.panel && viewItem =~ /^vixtab[.]remoteOffer/", "group": "offer@2" },
+        { "command": "vixtab.remoteWeb", "when": "view == vixtab.panel && viewItem == vixtab.remoteOffer.web", "group": "offer@3" }
       ],
       "commandPalette": [
         { "command": "vixtab.showTicket", "when": "false" },
@@ -83,7 +100,12 @@
           "maximum": 100,
           "markdownDescription": "Usage limit, in percent of the Claude account's plan. When the **5-hour session** or the **week (all models)** reaches it, the VixTab orchestrator pauses: it closes its ticket tabs without releasing the tickets (their work stays in their worktrees), waits for the limit to reset without spending tokens, then reopens them where they stopped. New tabs do not open meanwhile. VixTab reads the usage itself, like Claude Code's `/usage`, for every project on this machine. Saved for the `vixtab` command too (`vixtab usage limit`)."
         },
-        "vixtab.closeEmptyTicketWindows": { "type": "boolean", "default": true, "description": "Close a ticket window (opened by VixTab) when its last Claude tab closes." }
+        "vixtab.closeEmptyTicketWindows": { "type": "boolean", "default": true, "description": "Close a ticket window (opened by VixTab) when its last Claude tab closes." },
+        "vixtab.remote.notify": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "While a job source is connected (`vixtab remote connect`): a notification when one of its jobs is `done`, `failed` or `cancelled` (rejected too), or waits for your answer (`needs-answer`), with *Open result* and *Open on the web*; and one when it offers a job to run on this machine, with *Open*, *Later* and *Decline* (an offered job stays at the top of the panel's Remote jobs group either way). One window shows it, the focused one first."
+        }
       }
     }
   }

@@ -2,6 +2,11 @@
 
 Start with `vixtab doctor` inside the repository: every FAIL line comes with its fix.
 
+On a runner without VS Code use `vixtab doctor --headless` (chosen automatically when VS Code is not installed): it skips
+the extension and tab checks and checks the `claude` CLI, its login, the board and worktree folders, `git fetch` and the heavy
+cap. When `VIXTAB_CLAUDE_BIN` is a wrapper that runs claude as another user (`sudo -u runner claude "$@"`), doctor runs it
+and names that user; log in as that user, and point `CLAUDE_CONFIG_DIR` at its Claude config so the usage check reads it.
+
 ## `session open` exit codes
 
 | Exit | Meaning | What to do |

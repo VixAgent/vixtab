@@ -4,7 +4,7 @@
 // These are NOT public APIs of Claude Code. They were checked with Claude Code 2.1.280 (Linux, VS Code Remote SSH) and 2.1.308–2.1.310
 // (Windows). `vixtab doctor` re-checks each of them.
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { platform } from "../platform/index.ts";
 import { run } from "./run.ts";
 import { alive } from "./proc.ts";
@@ -34,9 +34,12 @@ export function registry(): SessionEntry[] {
 export const liveSessionsUnder = (roots: string[]) =>
   registry().filter((s) => alive(s.pid) && typeof s.cwd === "string" && roots.some((r) => isInside(s.cwd, r)));
 
-/** Transcript of a session: projects/<cwd with every non-alphanumeric replaced by '-'>/<id>.jsonl (searched if moved). */
+/** The folder of a working folder's transcripts: projects/<cwd with every non-alphanumeric replaced by '-'>. */
+export const projectDir = (cwd: string) => join(projectsDir(), native(cwd).replace(/[^A-Za-z0-9]/g, "-"));
+
+/** Transcript of a session: <projectDir(cwd)>/<id>.jsonl (searched in the other project folders if moved). */
 export function transcriptPath(cwd: string, sessionId: string): string {
-  const direct = join(projectsDir(), native(cwd).replace(/[^A-Za-z0-9]/g, "-"), `${sessionId}.jsonl`);
+  const direct = join(projectDir(cwd), `${sessionId}.jsonl`);
   if (existsSync(direct) || !existsSync(projectsDir())) return direct;
   for (const d of readdirSync(projectsDir())) {
     const p = join(projectsDir(), d, `${sessionId}.jsonl`);
@@ -86,10 +89,11 @@ export function folderTrusted(dir: string): boolean | null {
 /**
  * Environment for the CLI we start. The calling session exports CLAUDE_CODE_SESSION_ID, CLAUDE_CODE_CHILD_SESSION,
  * CLAUDE_CODE_MESSAGING_*, CLAUDECODE… — inherited, they make the new CLI act as a child of the caller (it exits at once).
- * Keep only Claude settings that belong to the user: the config dir and the model-provider switches.
+ * Keep only Claude settings that belong to the user: the config dir and the model-provider switches. VIXTAB_* stays (except
+ * the caller's window pid): a VIXTAB_CLAUDE_BIN wrapper that runs claude as another OS user may need them.
  */
-function cleanEnv(): Record<string, string> {
-  const keep = /^CLAUDE_(CONFIG_DIR|CODE_USE_(BEDROCK|VERTEX|FOUNDRY))$/i;
+export function cleanEnv(): Record<string, string> {
+  const keep = /^(CLAUDE_(CONFIG_DIR|CODE_USE_(BEDROCK|VERTEX|FOUNDRY))|VIXTAB_(?!EXT_HOST_PID$).*)$/i;
   const drop = /^(CLAUDE.*|AI_AGENT|MCP_.*|VSCODE_.*|TERM_PROGRAM.*|ELECTRON_.*|GIT_ASKPASS|OTEL_.*|VIXTAB_EXT_HOST_PID)$/i;
   const e: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined && (keep.test(k) || !drop.test(k))) e[k] = v;
@@ -98,8 +102,8 @@ function cleanEnv(): Record<string, string> {
 }
 
 // Screen text without ANSI codes and without whitespace (ConPTY replaces runs of spaces with cursor moves).
-const ANSI = /\x1b\[[0-9;?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[=>78DEHM]/g;
-const flat = (s: string) => s.replace(ANSI, "").replace(/\s+/g, "");
+export const ANSI = /\x1b\[[0-9;?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[=>78DEHM]/g;
+export const flat = (s: string) => s.replace(ANSI, "").replace(/\s+/g, "");
 
 export class TrustNeeded extends Error {}
 
@@ -120,6 +124,100 @@ export function lastAnswer(transcript: string): Answer | null {
     } catch {}
   }
   return null;
+}
+
+/** Token totals, as the remote protocol and `ticket usage` report them. `turns`: assistant messages (model calls). */
+export type Tokens = { input: number; output: number; cacheCreation: number; cacheRead: number; turns: number };
+
+/**
+ * The token totals of a session: its transcript and its sub-agents' transcripts (<id>/subagents/*.jsonl next to it). Claude
+ * Code writes one line per content block of an assistant message, each with the message's id and usage, so every message is
+ * counted once (the largest value of each field). Counts only: no text is kept. Read-only.
+ */
+export function sessionTokens(transcript: string): Tokens {
+  const sub = join(dirname(transcript), basename(transcript, ".jsonl"), "subagents");
+  const files = [transcript, ...(existsSync(sub) ? readdirSync(sub).filter((f) => f.endsWith(".jsonl")).map((f) => join(sub, f)) : [])];
+  const byMsg = new Map<string, number[]>();
+  for (const f of files) {
+    let text: string;
+    try {
+      text = readFileSync(f, "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of text.split("\n")) {
+      if (!line.includes('"usage"') || !line.includes('"assistant"')) continue;
+      try {
+        const l = JSON.parse(line), u = l?.message?.usage;
+        if (l.type !== "assistant" || !u || typeof u !== "object" || l.message.model === SYNTHETIC) continue;
+        const v = [u.input_tokens, u.output_tokens, u.cache_creation_input_tokens, u.cache_read_input_tokens].map((n) => (Number.isFinite(n) ? Number(n) : 0));
+        const key = `${basename(f)}:${l.message.id ?? l.uuid ?? byMsg.size}`;
+        const had = byMsg.get(key);
+        byMsg.set(key, had ? had.map((n, i) => Math.max(n, v[i])) : v);
+      } catch {}
+    }
+  }
+  const t: Tokens = { input: 0, output: 0, cacheCreation: 0, cacheRead: 0, turns: byMsg.size };
+  for (const [i, o, cc, cr] of byMsg.values()) [t.input, t.output, t.cacheCreation, t.cacheRead] = [t.input + i, t.output + o, t.cacheCreation + cc, t.cacheRead + cr];
+  return t;
+}
+
+export const noTokens = (): Tokens => ({ input: 0, output: 0, cacheCreation: 0, cacheRead: 0, turns: 0 });
+export const addTokens = (a: Tokens, b: Tokens): Tokens => ({
+  input: a.input + b.input, output: a.output + b.output, cacheCreation: a.cacheCreation + b.cacheCreation,
+  cacheRead: a.cacheRead + b.cacheRead, turns: a.turns + b.turns,
+});
+const n = (x: unknown) => (typeof x === "number" && Number.isFinite(x) ? x : 0);
+const fromUsage = (u: any, turns: number): Tokens => ({
+  input: n(u?.input_tokens), output: n(u?.output_tokens), cacheCreation: n(u?.cache_creation_input_tokens),
+  cacheRead: n(u?.cache_read_input_tokens), turns,
+});
+
+/**
+ * The tokens of the assistant messages of a transcript or a stream-json output. Claude Code writes one line per content block
+ * of a response, each with the response's usage: a message id is counted once (its last line). Claude Code's own error
+ * messages (model <synthetic>) are not model responses.
+ */
+export function messageTokens(text: string): Tokens {
+  const byId = new Map<string, any>();
+  const loose: any[] = [];
+  for (const line of text.split("\n")) {
+    if (!line.includes('"assistant"') || !line.includes('"usage"')) continue;
+    try {
+      const l = JSON.parse(line);
+      if (l?.type !== "assistant" || !l.message?.usage || l.message.model === SYNTHETIC) continue;
+      if (typeof l.message.id === "string") byId.set(l.message.id, l.message.usage);
+      else loose.push(l.message.usage);
+    } catch {} // a line still being written
+  }
+  return [...byId.values(), ...loose].reduce((t: Tokens, u) => addTokens(t, fromUsage(u, 1)), noTokens());
+}
+
+/** The usage of the last `result` line of a stream-json output (claude -p): the whole conversation, with its num_turns. */
+export function resultTokens(text: string): Tokens | null {
+  const lines = text.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].includes('"result"')) continue;
+    try {
+      const o = JSON.parse(lines[i]);
+      if (o?.type === "result" && o.usage) return fromUsage(o.usage, n(o.num_turns));
+    } catch {}
+  }
+  return null;
+}
+
+/** Sub-agent transcripts of a session: <transcript without .jsonl>/subagents/*.jsonl. */
+export function subagentTranscripts(transcript: string): string[] {
+  const d = join(transcript.replace(/\.jsonl$/, ""), "subagents");
+  try {
+    return readdirSync(d).filter((f) => f.endsWith(".jsonl")).sort().map((f) => join(d, f));
+  } catch {
+    return [];
+  }
+}
+/** sessionTokens, with whether the transcript exists and how many sub-agent transcripts it has. Read only. */
+export function transcriptTokens(transcript: string): { found: boolean; subagents: number; tokens: Tokens } {
+  return { found: existsSync(transcript), subagents: subagentTranscripts(transcript).length, tokens: sessionTokens(transcript) };
 }
 
 /**

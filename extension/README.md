@@ -28,6 +28,26 @@ The panel's **Tabs** section shows every Claude tab running on this machine, in 
 and *Finished and closed*: the tabs VixTab opened that have closed (last 50, with *Clear*). It refreshes every 5 s while the
 panel is visible. Windows without the VixTab extension are not listed.
 
+**Remote jobs.** Connected to a job source, a web app that runs jobs for you on another machine (`vixtab remote connect <url>`
+in a terminal, then `vixtab remote repo add <clone>`), the panel shows a **Remote jobs** group: the jobs of the last 14 days
+with their state, result and branch. Expand a job for its summary, commits (short SHA, title, files), pull request, tokens,
+duration, sessions and decisions. Right-click a job (or use the icons on its row) for **Open result** (its branch in a
+worktree of your clone and a labeled Claude tab there, on the job's own session when the runner keeps it), **Open on the
+web** and **Show log** (an output channel `VixTab: <id>` that follows the log while the job runs). A notification tells you
+when a job is `done`, `failed` or `cancelled` (rejected too), or waits for your answer, with *Open result* and *Open on the
+web*; one window shows it, the focused one first (*Settings ▸ VixTab: Remote Notify*). One `vixtab remote watch` runs per
+machine, started by a VS Code window and stopped with it (another window takes over); the other windows read its cache.
+
+**Jobs offered to your machine.** A job source can also offer a job to run here, with your own Claude account. Each new
+offer brings one notification with its title and repository: **Open** runs it here (`vixtab remote accept`: a ticket, a
+worktree on the job's branch in your allowed clone, and a labeled Claude tab with the job's prompt in the input box, not
+sent), **Later** leaves it for later, **Decline** asks for an optional reason and tells the job source you will not run it
+(`vixtab remote decline`, sent once). Offered jobs stay at the top of **Remote jobs** until you open or decline them; expand
+one for its repository, branch, how it finishes (merge, pull request or pushed branch) and its prompt, and use the icons on
+its row (Open, Decline, Open on the web). When this machine is busy (the resource gate: CPU, RAM, the usage limit), Open and
+Open result ask before opening the tab anyway. The extension never sees the token: everything goes through the `vixtab`
+command.
+
 Want to see it first? Run *VixTab: Create playground*: a sandbox with five sample tickets that cannot reach GitHub or your
 real projects.
 
@@ -85,10 +105,18 @@ thread.
 
 - **Atomic claims:** two sessions can never take the same ticket.
 - **One worktree and branch per ticket**, and a private port in `.vixtab.env` that moves out of the way when the port is busy.
-- **One merge at a time:** fetch, rebase, run the tests on exactly what will be pushed, push, and only then mark the ticket
-  done on the board. Tickets claimed or finished at the same moment never conflict on the board.
+- **Tests in parallel, one push at a time:** each ticket rebases on `main` and runs its tests before it takes the merge lock,
+  so several tickets test at once. In line, it pushes at once when `main` has not moved, else it tests again on the new
+  `main`: what is pushed always passed the tests on exactly the `main` it lands on. Only then is the ticket marked done on
+  the board. Tickets claimed or finished at the same moment never conflict on the board.
+- **A hung test cannot hold the queue:** a test run is stopped, with everything it started, after `merge.testTimeout`
+  (30 minutes by default); the merge exits 124 and pushes nothing.
+- **A burst of merges does not drown the machine:** each test run of a merge waits for a heavy slot of the machine, shared
+  by every project, and runs at low CPU priority (`merge.mem` caps its memory; `--no-heavy` starts at once).
 - **Red tests never land.** Tests always run with `pipefail`, so `… | tail` cannot hide a failure, and `done` refuses to
-  finish a ticket whose code is not merged.
+  finish a ticket whose branch is not on `main`.
+- **Network failures are loud.** Fetch and push are tried again while the remote cannot be reached; if it still fails,
+  `merge` exits 9 and pushes nothing.
 
 ![The life of a ticket](https://raw.githubusercontent.com/VixAgent/vixtab/main/docs/images/lifecycle.png)
 
@@ -105,8 +133,9 @@ shows what would move). The old files stay in your remote's git history; rewriti
 ![Resource gates and elastic heavy slots](https://raw.githubusercontent.com/VixAgent/vixtab/main/docs/images/gates.png)
 
 - **Resource gate** for new tabs, including RAM reserved for tabs opened a moment ago that have not grown yet.
-- **Heavy steps** (full test suites, E2E, builds, browsers) run through elastic slots, max(2, CPUs / 4), each with a memory
-  cap: a cgroup scope on Linux, a Job Object on Windows.
+- **Heavy steps** (full test suites, E2E, builds, browsers) run through elastic slots shared by every project on the
+  machine, max(2, CPUs / 4), each with a memory cap: a cgroup on Linux (a systemd scope, a delegated cgroup v2 subtree, or
+  `prlimit` as a weaker fallback), a Job Object on Windows.
 - **`vixtab watch ram`** alerts the orchestrator before the machine starts swapping.
 
 ## Your Claude plan is guarded
@@ -120,11 +149,16 @@ shows what would move). The old files stay in your remote's git history; rewriti
 
 ## Clean-up you can trust
 
-- `done` stops what still runs in the worktree (dev servers, browsers, test runners), then removes the worktree and branch.
+- `done` stops what still runs in the worktree (dev servers, browsers, test runners), then removes the worktree and branch:
+  the whole folder, `node_modules` included. A file still held open is reported (path, error, size), and `done` still
+  finishes; `vixtab worktree prune` deletes it later.
 - `vixtab procs orphans` finds processes left in finished tickets' folders.
+- `vixtab worktree list` shows each ticket worktree's size and build folders; `vixtab worktree prune` removes the leftovers
+  (never a ticket in progress, nor uncommitted or unmerged work). `vixtab doctor` warns when bun's or pnpm's package cache is
+  on another drive than the worktrees (every worktree then gets a full copy of its packages).
 - VS Code, Claude Code, sshd and the desktop shell are never stopped.
-- A lock whose owner died is taken over automatically. On Windows, leftover `node_modules` junctions are unlinked without
-  following them.
+- A lock whose owner died is taken over automatically. On Windows, `node_modules` junctions are unlinked without following
+  them: their targets (the package cache, the main checkout) stay intact.
 
 ## Try it without spending tokens
 
@@ -138,7 +172,9 @@ shows what would move). The old files stay in your remote's git history; rewriti
 ## Commands in VS Code
 
 **VixTab: Start orchestrator** (status-bar button) · **VixTab: Set up** · **VixTab: Run doctor** · **VixTab: Create playground** ·
-**VixTab: Even column widths**. The `vixtab` CLI does the rest (`vixtab help`).
+**VixTab: Even column widths** · **VixTab: Open remote job result** · **VixTab: Open remote job on the web** ·
+**VixTab: Show remote job log** · **VixTab: Open a remote job offered to run here** · **VixTab: Decline a remote job offered
+to run here**. The `vixtab` CLI does the rest (`vixtab help`).
 
 ## Requirements
 

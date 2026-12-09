@@ -19,6 +19,8 @@ function ffi() {
     CloseHandle: { args: [FFIType.ptr], returns: FFIType.bool },
     GlobalMemoryStatusEx: { args: [FFIType.ptr], returns: FFIType.bool },
     CreateJobObjectW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.ptr },
+    OpenJobObjectW: { args: [FFIType.u32, FFIType.bool, FFIType.ptr], returns: FFIType.ptr },
+    TerminateJobObject: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.bool },
     SetInformationJobObject: { args: [FFIType.ptr, FFIType.i32, FFIType.ptr, FFIType.u32], returns: FFIType.bool },
     AssignProcessToJobObject: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.bool },
     GetCurrentProcess: { args: [], returns: FFIType.ptr },
@@ -78,6 +80,11 @@ function joinMemoryJob(capMB: number): void {
   if (!k32.AssignProcessToJobObject(job, k32.GetCurrentProcess())) throw new Error("AssignProcessToJobObject failed");
   // The handle stays open until we exit; closing it (our death) kills the whole run.
 }
+
+/** A NUL-terminated UTF-16 string for the W functions. */
+const wide = (s: string) => new Uint8Array(Buffer.from(`${s}\0`, "utf16le"));
+/** Job objects made by contain(), open for the life of this process (closing the last handle stops what is left in them). */
+const jobs = new Map<string, any>();
 
 export const windows: Platform = {
   id: "windows",
@@ -157,6 +164,39 @@ export const windows: Platform = {
     joinMemoryJob(capMB);
     setPriority(10); // BELOW_NORMAL, inherited by children
     return runInherit(cmd);
+  },
+
+  cappedArgv: () => null,
+  contain(pid, name, capMB) {
+    ffi();
+    const job = k32.CreateJobObjectW(null, ffiPtr(wide(name)));
+    if (!job) return false;
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (x64, 144 bytes): LimitFlags @16 = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, with a cap
+    // also JOB_OBJECT_LIMIT_JOB_MEMORY and JobMemoryLimit @120.
+    const info = new Uint8Array(144), dv = new DataView(info.buffer);
+    dv.setUint32(16, 0x2000 | (capMB ? 0x200 : 0), true);
+    if (capMB) dv.setBigUint64(120, BigInt(Math.round(capMB)) * 1048576n, true);
+    const h = k32.OpenProcess(0x0101, false, pid); // PROCESS_SET_QUOTA | PROCESS_TERMINATE
+    const ok = !!h && k32.SetInformationJobObject(job, 9, ffiPtr(info), 144) && k32.AssignProcessToJobObject(job, h);
+    if (h) k32.CloseHandle(h);
+    if (!ok) {
+      k32.CloseHandle(job);
+      return false;
+    }
+    jobs.set(name, job);
+    return true;
+  },
+
+  stopGroup(_pid, name, _force) {
+    ffi();
+    const own = jobs.get(name);
+    const job = own ?? k32.OpenJobObjectW(0x0008, false, ffiPtr(wide(name))); // JOB_OBJECT_TERMINATE
+    if (!job) return false;
+    try {
+      return !!k32.TerminateJobObject(job, 1); // console programs have no SIGTERM: stopped at once, exit code 1
+    } finally {
+      if (!own) k32.CloseHandle(job);
+    }
   },
 
   rendererLoad() {

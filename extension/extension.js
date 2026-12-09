@@ -5,11 +5,15 @@
 //    every tab change and every 15 s, so the CLI counts tabs without asking the window.
 // 2. UI: status bar button and commands to start an orchestrator tab, set up the CLI and the Claude Code skills (every project, or per repository), run the doctor,
 //    and create a playground. The CLI ships inside this extension (bin/), built for the platform of the .vsix.
+// 3. Remote jobs: one `vixtab remote watch` per machine while a job source is connected, the jobs in the panel, a notification
+//    when one ends or asks, and Open result / Open on the web / Show log; jobs offered to run on this machine, with Open
+//    (remote accept) and Decline (see "Remote jobs" below).
 const vscode = require("vscode");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { execFile } = require("node:child_process");
+const crypto = require("node:crypto");
+const { execFile, spawn } = require("node:child_process");
 
 const CACHE = path.join(os.homedir(), ".cache", "vixtab");
 const COMMANDS = path.join(CACHE, "commands");
@@ -276,6 +280,7 @@ function watchTabs(context) {
 
 // ── CLI ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 let ctx;
+let remote = null; // Remote (below): remote jobs
 function cliPath() {
   const bundled = path.join(ctx.extensionPath, "bin", `vixtab${EXE}`);
   if (fs.existsSync(bundled)) {
@@ -582,6 +587,721 @@ function usageSection(u) {
   });
 }
 
+// ── Remote jobs ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+// Jobs that a job source (a web app, `vixtab remote connect`) runs elsewhere. One `vixtab remote watch --json` per machine
+// keeps the jobs cache (~/.cache/vixtab/remote/jobs.json) up to date: a window that finds none running starts it as its child,
+// with --parent so that it stops once this extension host is gone; another window then starts its own (the watch lock lets
+// only one run). Every window reads the cache for the panel and notices the job changes in it; a marker file per change lets
+// one window notify, the focused one first. The watch runs with --jobs: the jobs the source offers to run on this machine are
+// kept in offers.json next to the cache; every window reads it, one notifies each new offer (Open, Later, Decline), and the
+// panel lists the offers above the jobs until `remote accept` or `remote decline` drops them. The token stays with the CLI:
+// the extension reads `vixtab remote status --json`, the cache and offers.json, which hold none, and runs `remote show`,
+// `remote log`, `remote open`, `remote accept` and `remote decline` for the rest.
+const JOB_ACTIVE = new Set(["waiting-approval", "approved", "running"]);
+const JOB_ENDED = new Set(["done", "failed", "cancelled"]);
+const JOB_ICON = {
+  "waiting-approval": ["clock", "charts.yellow"],
+  approved: ["clock", "charts.blue"],
+  running: ["sync~spin", "charts.blue"],
+  done: ["pass", "testing.iconPassed"],
+  failed: ["error", "charts.red"],
+  cancelled: ["circle-slash", undefined],
+};
+const jobIcon = (j) => (j.result === "needs-answer" ? ["question", "charts.yellow"] : JOB_ICON[j.state] || ["circle-large-outline", undefined]);
+const jobState = (j) => `${j.state}${j.result ? ` (${j.result})` : ""}`;
+/** A change worth a notification: the job has ended, or its session waits for the developer's answer. */
+const notable = (j) => JOB_ENDED.has(j.state) || j.result === "needs-answer";
+const webUrl = (u) => (typeof u === "string" && /^https?:\/\/[^\s]+$/i.test(u) ? u : null);
+const txt = (v) => (typeof v === "string" ? v : v === undefined || v === null ? "" : String(v));
+const count = (v) => (Number(v) || 0).toLocaleString("en-US");
+/** The last line of a CLI's output that says something (its error). */
+const lastLine = (t) => (String(t || "").trim().split("\n").filter((l) => l.trim()).pop() || "").trim();
+/** A job offered to run here, as offers.json keeps it (`remote watch --jobs`): id, title, repo.url, base, branch, prompt, finish. */
+const isOffer = (o) => !!o && typeof o.id === "string" && !!o.repo && typeof o.repo.url === "string" && typeof o.prompt === "string";
+/** owner/name of a repository URL (https://host/owner/name.git, git@host:owner/name.git, a path): its last 2 parts. */
+const repoName = (u) => txt(u).replace(/[\\/]+$/, "").replace(/\.git$/i, "").split(/[\\/:]+/).filter(Boolean).slice(-2).join("/") || txt(u);
+const FINISH_TEXT = {
+  merge: "merge: ticket merge into the clone's branch, then ticket done",
+  pr: "pr: push the branch and open a pull request (not merged)",
+  "push-branch": "push-branch: push the branch (not merged)",
+};
+
+function onLines(stream, fn) {
+  let buf = "";
+  stream.setEncoding("utf8");
+  stream.on("data", (s) => {
+    buf += s;
+    const parts = buf.split(/\r?\n/);
+    buf = parts.pop();
+    for (const l of parts) if (l.trim()) fn(l);
+  });
+  stream.on("end", () => buf.trim() && fn(buf));
+}
+
+/** The rows under an expanded job: `vixtab remote show <id> --json` (docs/remote-protocol.md, GET jobs/<id>). */
+function jobRows(x) {
+  const k = (s) => `rjob:${txt(x.id)}:${s}`;
+  const list = (v) => (Array.isArray(v) ? v.filter((e) => e && typeof e === "object") : []);
+  const rows = [];
+  if (x.reason) rows.push(node("Reason", { id: k("reason"), icon: "info", description: txt(x.reason), tooltip: txt(x.reason) }));
+  const summary = txt(x.summary).trim(), lines = summary.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  rows.push(
+    node("Summary", {
+      id: k("summary"), icon: "note", description: lines[0] || "none", tooltip: summary || undefined, collapsed: true,
+      children: lines.length > 1 ? lines.map((l, i) => node(l, { id: k(`summary:${i}`), tooltip: l })) : undefined,
+    }),
+  );
+  const commits = list(x.commits);
+  rows.push(
+    node("Commits", {
+      id: k("commits"), icon: "git-commit", description: commits.length ? `${commits.length}` : "none",
+      children: commits.length
+        ? commits.map((c, i) => {
+            const files = Array.isArray(c.files) ? c.files.map(txt) : [];
+            const n = Array.isArray(c.files) ? files.length : Number(c.files) || 0;
+            return node(`${txt(c.sha).slice(0, 7)}  ${txt(c.title)}`, {
+              id: k(`commit:${i}:${txt(c.sha)}`), icon: "git-commit", collapsed: true,
+              description: `${plural(n, "file")} · +${count(c.added)} −${count(c.deleted)}`,
+              tooltip: [txt(c.sha), txt(c.title), ...files].filter(Boolean).join("\n"),
+              children: files.length ? files.map((f, j) => node(f, { id: k(`commit:${i}:file:${j}`), icon: "file" })) : undefined,
+            });
+          })
+        : undefined,
+    }),
+  );
+  const pr = x.pr && typeof x.pr === "object" ? x.pr : null, prUrl = pr && webUrl(pr.url);
+  rows.push(
+    node("Pull request", {
+      id: k("pr"), icon: "git-pull-request", description: pr && pr.url ? `${pr.number ? `#${txt(pr.number)} · ` : ""}${txt(pr.url)}` : "none",
+      tooltip: prUrl ? `${prUrl}\nClick to open it in the browser.` : undefined, command: prUrl ? "vscode.open" : undefined, args: prUrl ? [vscode.Uri.parse(prUrl)] : [],
+    }),
+  );
+  const t = x.tokens && typeof x.tokens === "object" ? x.tokens : null;
+  rows.push(
+    node("Tokens", {
+      id: k("tokens"), icon: "symbol-numeric",
+      description: t ? `input ${count(t.input)} · output ${count(t.output)} · cache write ${count(t.cacheCreation)} · cache read ${count(t.cacheRead)} · ${count(t.turns)} turns` : "unknown",
+    }),
+  );
+  const started = Date.parse(txt(x.startedAt)), finished = Date.parse(txt(x.finishedAt));
+  rows.push(
+    node("Duration", {
+      id: k("duration"), icon: "watch",
+      description: Number.isFinite(started) ? (Number.isFinite(finished) ? duration(finished - started) : `${JOB_ACTIVE.has(x.state) ? "running for" : "started"} ${duration(Date.now() - started)}${JOB_ACTIVE.has(x.state) ? "" : " ago"}`) : "not started",
+      tooltip: [Number.isFinite(started) ? `Started: ${when(started)}` : "", Number.isFinite(finished) ? `Finished: ${when(finished)}` : ""].filter(Boolean).join("\n") || undefined,
+    }),
+  );
+  const sessions = list(x.sessions);
+  rows.push(
+    node("Sessions", {
+      id: k("sessions"), icon: "comment-discussion", description: sessions.length ? `${sessions.length}` : "none", collapsed: true,
+      children: sessions.length
+        ? sessions.map((s, i) =>
+            node(txt(s.role) || "work", {
+              id: k(`session:${i}`), icon: "comment", description: [txt(s.model), s.transcript === true ? "transcript kept" : ""].filter(Boolean).join(" · "),
+              tooltip: [
+                `Session ${txt(s.id)}`,
+                s.sessionId ? `On the runner: ${txt(s.sessionId)}` : "",
+                s.transcript === true ? "The runner keeps its transcript: Open result opens the tab on this session (its history, on your account)." : "",
+              ].filter(Boolean).join("\n"),
+            }),
+          )
+        : undefined,
+    }),
+  );
+  const decisions = list(x.decisions);
+  rows.push(
+    node("Decisions", {
+      id: k("decisions"), icon: "law", description: decisions.length ? `${decisions.length}` : "none", collapsed: true,
+      children: decisions.length ? decisions.map((d, i) => node(txt(d.text), { id: k(`decision:${i}`), icon: "circle-small", description: d.at ? when(d.at) : "", tooltip: txt(d.text) })) : undefined,
+    }),
+  );
+  return rows;
+}
+
+class Remote {
+  constructor(changed) {
+    this.changed = changed; // refreshes the panel
+    this.status = null; // the last `vixtab remote status --json`, or { error } when the CLI gave none (an older CLI)
+    this.file = path.join(CACHE, "remote", "jobs.json"); // the jobs cache; `status.cache` says where the CLI keeps it
+    this.cache = null; // { url, cursor, lastCall, lastError, jobs } as last read
+    this.text = null; // that file's text as last read
+    this.seen = null; // { url, keys: Map id → "state|result" }: the changes this window has seen; the first read notifies nothing
+    this.offersFile = path.join(CACHE, "remote", "offers.json"); // the jobs offered to run here; `status.offersFile` says where
+    this.offered = null; // { url, lastError, offers } as last read (newest first)
+    this.offersText = null;
+    this.offerSeen = null; // { url, ids: Set }: the offers this window has handled (notified, or left to another window)
+    this.child = null; // this window's `remote watch`
+    this.childStarted = 0;
+    this.backoff = 0;
+    this.retry = null;
+    this.idleChecks = 0; // checks in a row that found no watch running (a ticket window leaves the first one to main windows)
+    this.checkedAt = 0;
+    this.details = new Map(); // job id → { key, at, job } or { key, at, error }
+    this.logs = new Map(); // job id → { channel, proc }
+    this.opening = new Set(); // job ids whose remote open, accept or decline runs
+    this.disposed = false;
+  }
+  start() {
+    this.watchFile();
+    this.watchOffers();
+    this.timer = setInterval(() => void this.check(), 30000);
+    this.cleanMarks();
+    return this.check(true);
+  }
+  dispose() {
+    this.disposed = true;
+    clearInterval(this.timer);
+    if (this.retry) clearTimeout(this.retry);
+    fs.unwatchFile(this.file);
+    fs.unwatchFile(this.offersFile);
+    this.stopWatch();
+    for (const l of this.logs.values()) {
+      if (l.proc) l.proc.kill();
+      l.channel.dispose();
+    }
+    this.logs.clear();
+  }
+  // The cache is replaced by a rename on every change: polling its mtime works on every file system (fs.watch does not).
+  // `remote connect` writes it too: a window that was not connected asks the CLI at once.
+  watchFile() {
+    fs.watchFile(this.file, { interval: 2000 }, () => (this.status && this.status.connected ? this.read() : void this.check(true)));
+  }
+  // offers.json: rewritten by the watch after every jobs/next call, and by remote accept and decline.
+  watchOffers() {
+    fs.watchFile(this.offersFile, { interval: 2000 }, () => this.readOffers());
+  }
+  // Every 30 s while connected; every 2 min otherwise (or at once when forced): each window runs the CLI for it.
+  async check(force = false) {
+    if (this.checking || this.disposed) return;
+    if (!force && this.status && !this.status.connected && Date.now() - this.checkedAt < 120000) return;
+    this.checking = true;
+    this.checkedAt = Date.now();
+    try {
+      const r = await runCli(["remote", "status", "--json"], undefined, true);
+      let s = null;
+      try {
+        s = JSON.parse(r.stdout);
+      } catch {}
+      if (!s || typeof s.connected !== "boolean") {
+        if (!this.status || !this.status.error) log(`remote: vixtab remote status --json gave no answer (exit ${r.code}): ${lastLine(r.text)}`);
+        this.status = { error: lastLine(r.text) || `exit ${r.code}` };
+        return;
+      }
+      if (s.cache && s.cache !== this.file) {
+        fs.unwatchFile(this.file);
+        this.file = s.cache;
+        this.text = null;
+        this.watchFile();
+      }
+      if (s.offersFile && s.offersFile !== this.offersFile) {
+        fs.unwatchFile(this.offersFile);
+        this.offersFile = s.offersFile;
+        this.offersText = null;
+        this.watchOffers();
+      }
+      const was = this.status;
+      this.status = s;
+      if (!s.connected) {
+        this.stopWatch();
+        Object.assign(this, { cache: null, text: null, seen: null, offered: null, offersText: null, offerSeen: null });
+        this.details.clear();
+      } else {
+        this.idleChecks = s.watch ? 0 : this.idleChecks + 1;
+        if (!s.watch && !this.child && !this.retry && (!isTicketWindow() || this.idleChecks >= 2)) this.startWatch();
+        this.read();
+        this.readOffers();
+      }
+      const pid = (x) => (x && x.watch ? x.watch.pid : 0);
+      if (!was || was.error || was.connected !== s.connected || was.url !== s.url || pid(was) !== pid(s) || was.lastError !== s.lastError) this.changed();
+    } finally {
+      this.checking = false;
+    }
+  }
+  startWatch() {
+    // --jobs: also the jobs offered to run here (jobs/next), listed in offers.json; the watch starts none of them.
+    const args = ["remote", "watch", "--json", "--jobs", "--parent", String(process.pid)];
+    const p = spawn(cliPath(), args, { cwd: os.homedir(), env: { ...process.env }, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    this.child = p;
+    this.childStarted = Date.now();
+    log(`remote: started vixtab ${args.join(" ")}${p.pid ? ` (pid ${p.pid})` : ""}`);
+    onLines(p.stdout, (l) => {
+      let it = null;
+      try {
+        it = JSON.parse(l);
+      } catch {}
+      // The watch writes the cache (a job's change) or offers.json ({"type":"job"}: a job offered here) before it prints the line.
+      if (it && it.type === "job") {
+        log(`remote: ${txt(it.id)} offered to run here — ${txt(it.title)} (${repoName(it.repo && it.repo.url)})`);
+        return this.readOffers();
+      }
+      log(`remote: ${it && it.id ? `${it.id} ${jobState(it)}${it.title ? ` — ${it.title}` : ""}` : l}`);
+      this.read();
+    });
+    onLines(p.stderr, (l) => log(/^remote watch/.test(l) ? l : `remote watch: ${l}`));
+    let over = false;
+    const ended = (code, signal, err) => {
+      if (over) return;
+      over = true;
+      if (this.child === p) this.child = null;
+      if (this.disposed) return;
+      if (code === 5) {
+        log("remote: another process runs remote watch: this window reads its cache");
+        this.backoff = 0;
+      } else {
+        if (Date.now() - this.childStarted > 120000) this.backoff = 0; // it ran a while: not a crash loop
+        this.backoff = this.backoff ? Math.min(300000, this.backoff * 2) : 5000;
+        log(`remote: remote watch ${err ? `could not start (${err.message})` : `ended (${signal || `exit ${code}`})`} — checking again in ${this.backoff / 1000} s`);
+        this.retry = setTimeout(() => {
+          this.retry = null;
+          void this.check(true);
+        }, this.backoff);
+      }
+      this.changed();
+    };
+    p.on("error", (e) => ended(null, null, e));
+    p.on("exit", (code, signal) => ended(code, signal));
+    setTimeout(() => this.child === p && void this.check(true), 2000); // the panel shows who holds the watch once it has the lock
+  }
+  stopWatch() {
+    const p = this.child;
+    this.child = null;
+    if (p) {
+      log(`remote: stopping remote watch (pid ${p.pid})`);
+      try {
+        p.kill();
+      } catch {}
+    }
+  }
+  read() {
+    const s = this.status;
+    if (!s || !s.connected || this.disposed) return;
+    let text = "";
+    try {
+      text = fs.readFileSync(this.file, "utf8");
+    } catch (e) {
+      if (!e || e.code !== "ENOENT") return; // being replaced (Windows): the next change or check reads it
+    }
+    if (text === this.text) return;
+    let o = null;
+    try {
+      o = text ? JSON.parse(text) : null;
+    } catch {
+      return;
+    }
+    this.text = text;
+    const mine = o && o.url === s.url && Array.isArray(o.jobs);
+    this.cache = { ...(mine ? o : { url: s.url, cursor: null, lastCall: null, lastError: null }), jobs: mine ? o.jobs.filter((j) => j && typeof j.id === "string" && typeof j.state === "string") : [] };
+    this.notice(this.cache);
+    this.changed();
+  }
+  // offers.json of the connected job source. Every offer not yet handled by this window is notified (a marker file per offer
+  // lets one window do it, once per machine): an offer waits for the developer's decision, so the first read notifies too.
+  readOffers() {
+    const s = this.status;
+    if (!s || !s.connected || this.disposed) return;
+    let text = "";
+    try {
+      text = fs.readFileSync(this.offersFile, "utf8");
+    } catch (e) {
+      if (!e || e.code !== "ENOENT") return; // being replaced (Windows): the next change or check reads it
+    }
+    if (text === this.offersText) return;
+    let o = null;
+    try {
+      o = text ? JSON.parse(text) : null;
+    } catch {
+      return;
+    }
+    this.offersText = text;
+    const mine = o && o.url === s.url && Array.isArray(o.offers);
+    const next = { url: s.url, lastError: (mine && o.lastError) || null, offers: mine ? o.offers.filter(isOffer) : [] };
+    // The watch rewrites the file after every jobs/next call (lastCall): the panel changes only when the offers or the error do.
+    const shown = (x) => (x ? `${x.offers.map((f) => f.id).join(" ")}|${x.lastError || ""}` : "");
+    const was = this.offered;
+    this.offered = next;
+    if (!this.offerSeen || this.offerSeen.url !== next.url) this.offerSeen = { url: next.url, ids: new Set() };
+    for (const f of next.offers) {
+      if (this.offerSeen.ids.has(f.id)) continue;
+      this.offerSeen.ids.add(f.id);
+      this.notifyOffer(next.url, f);
+    }
+    if (shown(was) !== shown(next)) this.changed();
+  }
+  offers() {
+    return (this.offered && this.offered.offers) || [];
+  }
+  // What changed since the last read. The first read of a connection only records the jobs (they are not news), and so does
+  // every read until the cache has a cursor (connect has made its first call).
+  notice(c) {
+    const key = (j) => `${j.state}|${j.result || ""}`;
+    if (!this.seen || this.seen.url !== c.url || this.seen.cursor === null) {
+      this.seen = { url: c.url, cursor: c.cursor === undefined ? null : c.cursor, keys: new Map(c.jobs.map((j) => [j.id, key(j)])) };
+      return;
+    }
+    this.seen.cursor = c.cursor;
+    for (const j of c.jobs) {
+      const k = key(j);
+      if (this.seen.keys.get(j.id) === k) continue;
+      this.seen.keys.set(j.id, k);
+      this.details.delete(j.id);
+      if (notable(j)) this.notify(c.url, j);
+    }
+  }
+  marks() {
+    return path.join(path.dirname(this.file), "notified");
+  }
+  /** Creates the marker file of a notification; false when it exists (another window, or an earlier run, showed it). */
+  mark(parts, text) {
+    const file = path.join(this.marks(), crypto.createHash("sha1").update(parts.join("\n")).digest("hex"));
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, text, { flag: "wx" });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  // Every window sees the change; the one that creates its marker file first shows it. A window that is not focused waits
+  // 3 s, longer than a focused window takes to see the change (the cache is polled every 2 s).
+  notify(url, j) {
+    if (!vscode.workspace.getConfiguration("vixtab").get("remote.notify", true)) return;
+    setTimeout(
+      () => {
+        if (this.disposed || !this.mark([url, j.id, j.state, j.result || "", j.at], `${j.id} ${jobState(j)}\n`)) return;
+        log(`remote: notification for ${j.id} ${jobState(j)}`);
+        const open = "Open result", web = "Open on the web";
+        const text = `VixTab: job ${j.id} ${jobState(j)}${j.title ? ` — ${j.title}` : ""}${j.reason ? `. ${j.reason}` : ""}`;
+        const show = j.state === "failed" || j.result === "needs-answer" ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
+        void show(text, open, ...(webUrl(j.url) ? [web] : [])).then((a) => (a === open ? this.openResult(j) : a === web ? this.openWeb(j) : undefined));
+      },
+      vscode.window.state.focused ? 0 : 3000,
+    );
+  }
+  // A job offered to run here: Open (remote accept), Later (it stays in the panel), Decline (remote decline, a reason if any).
+  notifyOffer(url, o) {
+    if (!vscode.workspace.getConfiguration("vixtab").get("remote.notify", true)) return;
+    setTimeout(
+      () => {
+        if (this.disposed || !this.offers().some((x) => x.id === o.id)) return; // accepted or declined meanwhile
+        if (!this.mark([url, "offer", o.id], `${o.id} offered\n`)) return;
+        log(`remote: notification for ${o.id}, offered to run here`);
+        const open = "Open", later = "Later", no = "Decline";
+        const text = `VixTab: job ${o.id} is offered to run on this machine — ${o.title || "(no title)"} (${repoName(o.repo.url)}). Open starts it in a new tab, its prompt ready to send.`;
+        void vscode.window.showInformationMessage(text, open, later, no).then((a) => {
+          if (a === open) return this.accept(o);
+          if (a === no) return this.decline(o);
+          if (a === later) log(`remote: ${o.id} left for later (VixTab panel ▸ Remote jobs)`);
+        });
+      },
+      vscode.window.state.focused ? 0 : 3000,
+    );
+  }
+  cleanMarks() {
+    try {
+      for (const f of fs.readdirSync(this.marks())) {
+        const p = path.join(this.marks(), f);
+        if (Date.now() - fs.statSync(p).mtimeMs > 14 * 86400000) fs.unlinkSync(p);
+      }
+    } catch {}
+  }
+  jobs() {
+    return (this.cache && this.cache.jobs) || [];
+  }
+
+  // ── The panel's group ──
+  section() {
+    const s = this.status;
+    if (!s || s.error || !s.connected) return null;
+    const offers = this.offers(), offered = new Set(offers.map((o) => o.id));
+    const jobs = this.jobs().filter((j) => !offered.has(j.id)); // an offered job shows once, as an offer, until accepted or declined
+    const w = s.watch, mine = !!(w && this.child && w.pid === this.child.pid);
+    const err = this.cache ? this.cache.lastError : s.lastError, lastCall = (this.cache && this.cache.lastCall) || s.lastCall;
+    const offerErr = this.offered && this.offered.lastError;
+    const active = jobs.filter((j) => JOB_ACTIVE.has(j.state)).length, asking = jobs.filter((j) => j.result === "needs-answer").length;
+    const tooltip = [
+      `Job source: ${s.url}`,
+      `remote watch: ${w ? `pid ${w.pid}${mine ? ", started by this window" : ""}, since ${when(w.since)}` : "not running (a VS Code window starts it within 30 s)"}`,
+      `Last call: ${lastCall ? when(lastCall) : "none yet"}${err ? ` — failed: ${err}` : ""}`,
+      `Jobs offered to run on this machine: ${offers.length ? `${offers.length}, at the top` : "none"}${offerErr ? ` (jobs/next failed: ${offerErr})` : ""} (${this.offersFile}).`,
+      `The jobs of the last 14 days, newest first (${this.file}).`,
+      s.repos && s.repos.length ? `Allowed clones: ${s.repos.join(", ")}` : "No clone allowed yet: Open result and Open ask for one (vixtab remote repo add <folder>).",
+      "Right-click an offered job: Open (runs it here in a new tab), Decline. A job: Open result, Open on the web, Show log.",
+    ].join("\n");
+    const rows = [...offers.map((o) => this.offerNode(o)), ...jobs.map((j) => this.jobNode(j))];
+    return node("Remote jobs", {
+      id: "remote", icon: err ? "warning" : offers.length ? "bell-dot" : "cloud", color: err ? "charts.yellow" : undefined, tooltip,
+      description: [offers.length ? `${offers.length} offered` : "", plural(jobs.length, "job"), active ? `${active} active` : "", asking ? `${asking} asking` : "", err ? "job source unreachable" : w ? "" : "watch not running"].filter(Boolean).join(" · "),
+      children: rows.length ? rows : [node("No job in the last 14 days", { id: "remote:none", icon: "info" })],
+    });
+  }
+  // A job offered to run here (offers.json): what accept would do, read from the offer itself (no CLI call).
+  offerNode(o) {
+    const k = (s) => `roffer:${o.id}:${s}`;
+    const at = Date.parse(o.at), prompt = o.prompt.trim(), lines = prompt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const branch = `${o.branch || `vixtab/${o.id}`} from ${o.base || "the clone's branch"}`;
+    const t = node(`${o.id}  ${o.title || "(no title)"}`, {
+      id: `roffer:${o.id}`, icon: "bell-dot", color: "charts.yellow", collapsed: true,
+      context: webUrl(o.url) ? "vixtab.remoteOffer.web" : "vixtab.remoteOffer",
+      description: ["offered", o.label, repoName(o.repo.url), o.finish, Number.isFinite(at) ? `${duration(Date.now() - at)} ago` : ""].filter(Boolean).join(" · "),
+      tooltip:
+        [
+          `${o.id}  ${o.title}`,
+          "Offered to run on this machine, with your Claude account.",
+          `Repository: ${o.repo.url}`,
+          `Branch: ${branch}`,
+          `Finish: ${FINISH_TEXT[o.finish] || o.finish}`,
+          o.url ? `Web: ${o.url}` : "",
+          Number.isFinite(at) ? `Offered: ${when(at)}` : "",
+        ].filter(Boolean).join("\n") + "\n\nOpen: a ticket and a worktree in the allowed clone, then a new tab with the prompt ready to send (not sent). Decline: the job source hears you will not run it.",
+      children: [
+        node("Repository", { id: k("repo"), icon: "repo", description: o.repo.url, tooltip: o.repo.url }),
+        node("Branch", { id: k("branch"), icon: "git-branch", description: branch }),
+        node("Finish", { id: k("finish"), icon: "check-all", description: FINISH_TEXT[o.finish] || txt(o.finish) }),
+        node("Prompt", {
+          id: k("prompt"), icon: "comment", description: lines[0] || "(empty)", tooltip: prompt || undefined, collapsed: true,
+          children: lines.length > 1 ? lines.map((l, i) => node(l, { id: k(`prompt:${i}`), tooltip: l })) : undefined,
+        }),
+      ],
+    });
+    t.offer = o;
+    return t;
+  }
+  jobNode(j) {
+    const [icon, color] = jobIcon(j);
+    const changed = Date.parse(j.at);
+    const t = node(`${j.id}  ${j.title || "(no title)"}`, {
+      id: `rjob:${j.id}`, icon, color, collapsed: true, children: [],
+      context: webUrl(j.url) ? "vixtab.remoteJob.web" : "vixtab.remoteJob",
+      description: [jobState(j), j.branch, Number.isFinite(changed) ? `${duration(Date.now() - changed)} ago` : ""].filter(Boolean).join(" · "),
+      tooltip:
+        [
+          `${j.id}  ${j.title}`,
+          `State: ${jobState(j)}`,
+          j.reason ? `Reason: ${j.reason}` : "",
+          j.branch ? `Branch: ${j.branch}` : "",
+          j.url ? `Web: ${j.url}` : "",
+          Number.isFinite(changed) ? `Changed: ${when(changed)}` : "",
+        ].filter(Boolean).join("\n") + "\n\nExpand: summary, commits, pull request, tokens, duration, sessions, decisions.",
+    });
+    t.job = j;
+    t.lazy = () => this.jobChildren(j);
+    return t;
+  }
+  async jobChildren(j) {
+    const d = await this.detail(j);
+    if (d.error) return [node("Could not read the job", { id: `rjob:${j.id}:error`, icon: "warning", color: "charts.yellow", description: d.error, tooltip: d.error })];
+    return jobRows(d.job);
+  }
+  // A job's detail, read again when the job changed, and every 30 s while it is active (tokens, log, commits grow).
+  async detail(j) {
+    const key = `${j.at}|${jobState(j)}`, had = this.details.get(j.id);
+    if (had && had.key === key && ((!had.error && !JOB_ACTIVE.has(j.state)) || Date.now() - had.at < 30000)) return had;
+    const r = await runCli(["remote", "show", j.id, "--json"], undefined, true);
+    let job = null;
+    try {
+      job = JSON.parse(r.stdout);
+    } catch {}
+    const d = job && typeof job === "object" ? { key, at: Date.now(), job } : { key, at: Date.now(), error: lastLine(r.text) || `exit ${r.code}` };
+    this.details.set(j.id, d);
+    return d;
+  }
+
+  // ── Commands: a tree item (right-click), a job (notification buttons), an id, or nothing (a quick pick) ──
+  async jobOf(arg, what) {
+    if (arg && arg.job) return arg.job;
+    if (arg && arg.offer) return arg.offer; // Open on the web of an offered job
+    if (arg && typeof arg === "object" && typeof arg.id === "string") return arg;
+    const jobs = this.jobs();
+    if (typeof arg === "string") return jobs.find((j) => j.id === arg) || { id: arg, state: "", url: null };
+    if (!jobs.length) {
+      vscode.window.showInformationMessage(this.status && this.status.connected ? "VixTab: no remote job in the last 14 days." : "VixTab: not connected to a job source (vixtab remote connect <url> in a terminal).");
+      return null;
+    }
+    const p = await vscode.window.showQuickPick(
+      jobs.map((j) => ({ label: `${j.id}  ${j.title}`, description: [jobState(j), j.branch].filter(Boolean).join(" · "), j })),
+      { placeHolder: `${what}: which job?` },
+    );
+    return p ? p.j : null;
+  }
+  // `remote open` or `remote accept`: the tab opens in a window of the clone (its own folder), not necessarily this one. The
+  // CLI stops when no clone of the job's repository is allowed (exit 2: choose one), Claude Code does not trust the clone
+  // yet (exit 3: ask, then --trust), or the resource gate is closed (exit 6, NOT OPENED: ask, then --no-gate — the developer
+  // asked for this one tab, as with Start orchestrator). Its result once it ran (code 0 or an error), or null when the
+  // developer stopped.
+  async inClone(args, what) {
+    let trust = false, noGate = false;
+    for (;;) {
+      const r = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `VixTab: opening ${what}…` }, () =>
+        runCli([...args, ...(trust ? ["--trust"] : []), ...(noGate ? ["--no-gate"] : [])]),
+      );
+      // The gate's refusal: "NOT OPENED: sessions=… — CPU 86% > 85%", or "… resource gate closed — …" (an opener ahead waits).
+      const gate = r.code === 6 && !noGate ? /^NOT OPENED: (?:(sessions=.*?) — (.+)|.*?resource gate closed — (.+?)(?: \(the opener ahead.*)?)$/m.exec(r.text) : null;
+      if (gate) {
+        const yes = "Open anyway";
+        const why = gate[2] || gate[3];
+        const ans = await vscode.window.showWarningMessage(
+          `VixTab: ${what} did not open: the resource gate is closed (${why}).\n\nThe gate keeps an orchestrator from opening more tabs than this machine can carry. Open this one tab anyway?`,
+          { modal: true },
+          yes,
+        );
+        if (ans !== yes) return null;
+        noGate = true;
+        continue;
+      }
+      if (r.code === 3 && !trust && /^trust:/m.test(r.text)) {
+        const yes = "Trust folder and continue";
+        const folder = (/trust (.+?) yet/.exec(r.text) || [])[1] || "the clone";
+        const ans = await vscode.window.showWarningMessage(
+          `Claude Code has not been told to trust this folder yet:\n${folder}\n\n${what[0].toUpperCase()}${what.slice(1)} opens there in a Claude session, so Claude Code asks once whether you trust the files in this folder (its settings may run commands). Trust it?`,
+          { modal: true },
+          yes,
+        );
+        if (ans !== yes) return null;
+        trust = true;
+        continue;
+      }
+      const clone = /no allowed clone of (\S+)/.exec(r.text);
+      if (r.code === 2 && clone) {
+        const allow = "Choose a clone…";
+        if ((await vscode.window.showWarningMessage(`VixTab: ${what} opens in a local clone of ${clone[1]}, and none is allowed on this machine yet. Choose one (vixtab remote repo add).`, allow)) !== allow) return null;
+        const here = (vscode.workspace.workspaceFolders || [])[0];
+        const dir = await vscode.window.showOpenDialog({ canSelectFolders: true, canSelectFiles: false, canSelectMany: false, openLabel: "Allow this clone", defaultUri: here ? here.uri : undefined });
+        if (!dir || !dir.length) return null;
+        const a = await runCli(["remote", "repo", "add", dir[0].fsPath]);
+        if (a.code !== 0) {
+          out.show(true);
+          vscode.window.showErrorMessage(`VixTab: ${lastLine(a.text)}`);
+          return null;
+        }
+        void this.check(true); // the panel's tooltip lists the allowed clones
+        continue;
+      }
+      return r;
+    }
+  }
+  async openResult(arg) {
+    const j = await this.jobOf(arg, "Open result");
+    if (!j) return;
+    if (this.opening.has(j.id)) return void vscode.window.setStatusBarMessage(`VixTab: the result of ${j.id} is opening…`, 5000);
+    this.opening.add(j.id);
+    try {
+      const r = await this.inClone(["remote", "open", j.id], `the result of ${j.id}`);
+      if (!r) return;
+      if (r.code === 0) {
+        const m = /^worktree=(.+?) branch=(\S*)/m.exec(r.stdout) || [];
+        const note = /^transcript: (session .+? imported)/m.exec(r.stdout) ? " on the job's own session" : "";
+        vscode.window.setStatusBarMessage(`VixTab: ${j.id} is open${note}${m[1] ? ` — worktree ${m[1]}, branch ${m[2]}` : ""}`, 15000);
+        return;
+      }
+      out.show(true);
+      vscode.window.showErrorMessage(`VixTab: could not open the result of ${j.id} (exit ${r.code}): ${lastLine(r.text)}`);
+    } finally {
+      this.opening.delete(j.id);
+    }
+  }
+
+  // ── Jobs offered to run on this machine: a tree item, an offer (notification buttons), an id, or nothing (a quick pick) ──
+  async offerOf(arg, what) {
+    if (arg && arg.offer) return arg.offer;
+    if (isOffer(arg)) return arg;
+    const offers = this.offers();
+    if (typeof arg === "string") return offers.find((o) => o.id === arg) || { id: arg, title: "" };
+    if (!offers.length) {
+      vscode.window.showInformationMessage(this.status && this.status.connected ? "VixTab: no job is offered to run on this machine." : "VixTab: not connected to a job source (vixtab remote connect <url> in a terminal).");
+      return null;
+    }
+    const p = await vscode.window.showQuickPick(
+      offers.map((o) => ({ label: `${o.id}  ${o.title}`, description: `${repoName(o.repo.url)} · ${o.finish}`, o })),
+      { placeHolder: `${what}: which offered job?` },
+    );
+    return p ? p.o : null;
+  }
+  // Open: `vixtab remote accept <id>` — ticket, worktree on the job's branch, a tab labelled <prefix>-<id> with the job's prompt
+  // in its input box (not sent); the job source hears `opened`. The tab's progress is reported by the watch.
+  async accept(arg) {
+    const o = await this.offerOf(arg, "Open");
+    if (!o) return;
+    if (this.opening.has(o.id)) return void vscode.window.setStatusBarMessage(`VixTab: job ${o.id} is opening…`, 5000);
+    this.opening.add(o.id);
+    try {
+      const r = await this.inClone(["remote", "accept", o.id], `job ${o.id}`);
+      if (!r) return;
+      if (r.code === 0) {
+        const m = /^worktree=(.+?) branch=(\S*)/m.exec(r.stdout) || [];
+        vscode.window.setStatusBarMessage(`VixTab: job ${o.id} is open in a new tab, its prompt ready to send${m[1] ? ` — worktree ${m[1]}, branch ${m[2]}` : ""}`, 15000);
+        return;
+      }
+      out.show(true);
+      vscode.window.showErrorMessage(`VixTab: could not open job ${o.id} (exit ${r.code}): ${lastLine(r.text)}`);
+    } finally {
+      this.opening.delete(o.id);
+      this.readOffers(); // accept drops the offer from offers.json
+    }
+  }
+  // Decline: an optional reason (Escape keeps the offer), then `vixtab remote decline <id>`, which tells the job source once.
+  async decline(arg) {
+    const o = await this.offerOf(arg, "Decline");
+    if (!o) return;
+    if (this.opening.has(o.id)) return void vscode.window.setStatusBarMessage(`VixTab: job ${o.id} is being handled…`, 5000);
+    const input = await vscode.window.showInputBox({
+      title: `Decline job ${o.id}${o.title ? ` — ${o.title}` : ""}`,
+      prompt: "The job source hears that you will not run it on this machine. A reason is optional (one line, it sees it). Escape keeps the offer.",
+      placeHolder: "Reason (optional)",
+      ignoreFocusOut: true,
+    });
+    if (input === undefined) return;
+    const reason = input.replace(/\s+/g, " ").trim();
+    this.opening.add(o.id);
+    try {
+      const r = await runCli(["remote", "decline", o.id, ...(reason ? [`--reason=${reason}`] : [])]);
+      if (r.code === 0) return void vscode.window.setStatusBarMessage(`VixTab: declined job ${o.id}${reason ? ` (${reason})` : ""}`, 10000);
+      out.show(true);
+      vscode.window.showErrorMessage(`VixTab: could not decline job ${o.id} (exit ${r.code}): ${lastLine(r.text)}`);
+    } finally {
+      this.opening.delete(o.id);
+      this.readOffers(); // decline drops the offer from offers.json
+    }
+  }
+  async openWeb(arg) {
+    const j = await this.jobOf(arg, "Open on the web");
+    if (!j) return;
+    const u = webUrl(j.url);
+    if (!u) return void vscode.window.showInformationMessage(`VixTab: the job source gives no web page for ${j.id}.`);
+    await vscode.env.openExternal(vscode.Uri.parse(u));
+  }
+  // An output channel per job, fed by `vixtab remote log <id>` (--follow while the job is active: until it has ended).
+  async showLog(arg) {
+    const j = await this.jobOf(arg, "Show log");
+    if (!j) return;
+    const now = this.jobs().find((x) => x.id === j.id) || j;
+    let l = this.logs.get(j.id);
+    if (!l) this.logs.set(j.id, (l = { channel: vscode.window.createOutputChannel(`VixTab: ${j.id}`), proc: null }));
+    l.channel.show(true);
+    if (l.proc) return; // already streaming
+    l.channel.clear();
+    const follow = JOB_ACTIVE.has(now.state);
+    const args = ["remote", "log", j.id, ...(follow ? ["--follow"] : [])];
+    const p = spawn(cliPath(), args, { cwd: os.homedir(), env: { ...process.env }, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    l.proc = p;
+    log(`$ vixtab ${args.join(" ")}`);
+    const write = (s) => l.channel.append(s);
+    p.stdout.setEncoding("utf8");
+    p.stderr.setEncoding("utf8");
+    p.stdout.on("data", write);
+    p.stderr.on("data", write);
+    let over = false;
+    const ended = (code, e) => {
+      if (over) return;
+      over = true;
+      if (l.proc === p) l.proc = null;
+      if (!this.disposed) l.channel.appendLine(e ? `(could not run vixtab: ${e.message})` : `— ${follow ? "following stopped" : "end of the log"}${code ? ` (exit ${code})` : ""}; Show log reads it again.`);
+    };
+    p.on("error", (e) => ended(null, e));
+    p.on("close", (code) => ended(code));
+  }
+}
+
 class Panel {
   constructor() {
     this.changed = new vscode.EventEmitter();
@@ -645,7 +1365,7 @@ class Panel {
     return this.board;
   }
   async getChildren(e) {
-    if (e) return e.children || [];
+    if (e) return e.lazy ? e.lazy() : e.children || [];
     const folder = ((vscode.workspace.workspaceFolders || [])[0] || {}).uri;
     const dir = folder ? folder.fsPath : null;
     const version = ctx.extension.packageJSON.version;
@@ -675,6 +1395,8 @@ class Panel {
         );
       } else rows.push(node("Board", { icon: "checklist", description: b.ok ? "empty" : "none yet — the orchestrator creates it", tooltip: b.ok ? "" : b.error }));
     }
+    const jobs = remote && remote.section(); // only while a job source is connected
+    if (jobs) rows.push(jobs);
     rows.push(usageSection(await this.loadUsage(false)));
     if (!this.tabs) await this.fetchTabs(false);
     rows.push(tabsSection(this.tabs, this.loads));
@@ -742,6 +1464,9 @@ function activate(context) {
   scan();
 
   const panel = new Panel();
+  remote = new Remote(() => panel.refresh(false));
+  context.subscriptions.push({ dispose: () => remote && remote.dispose() });
+  void remote.start();
   const view = vscode.window.createTreeView("vixtab.panel", { treeDataProvider: panel });
   const tick = setInterval(() => view.visible && panel.refresh(true), 60000); // the board changes while sessions work
   // Tabs: a cheap read every 5 s while the panel is visible; renderer load (it samples for seconds) at most once a minute.
@@ -763,7 +1488,7 @@ function activate(context) {
     vscode.commands.registerCommand("vixtab.setup", () => setup(false)),
     vscode.commands.registerCommand("vixtab.doctor", doctor),
     vscode.commands.registerCommand("vixtab.status", showStatus),
-    vscode.commands.registerCommand("vixtab.refresh", () => (panel.refresh(true), panel.pollTabs(false), panel.pollTabs(true))),
+    vscode.commands.registerCommand("vixtab.refresh", () => (panel.refresh(true), panel.pollTabs(false), panel.pollTabs(true), void remote.check(true))),
     vscode.commands.registerCommand("vixtab.clearClosedTabs", async () => {
       await runCli(["tabs", "clear"], undefined, true);
       panel.pollTabs(false);
@@ -779,6 +1504,11 @@ function activate(context) {
     vscode.commands.registerCommand("vixtab.openSettings", () => vscode.commands.executeCommand("workbench.action.openSettings", SETTINGS)),
     vscode.commands.registerCommand("vixtab.createPlayground", createPlayground),
     vscode.commands.registerCommand("vixtab.evenColumns", () => vscode.commands.executeCommand("workbench.action.evenEditorWidths")),
+    vscode.commands.registerCommand("vixtab.remoteOpen", (arg) => remote.openResult(arg)),
+    vscode.commands.registerCommand("vixtab.remoteWeb", (arg) => remote.openWeb(arg)),
+    vscode.commands.registerCommand("vixtab.remoteLog", (arg) => remote.showLog(arg)),
+    vscode.commands.registerCommand("vixtab.remoteAccept", (arg) => remote.accept(arg)),
+    vscode.commands.registerCommand("vixtab.remoteDecline", (arg) => remote.decline(arg)),
   );
 
   const item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
@@ -830,6 +1560,7 @@ function activate(context) {
 
 function deactivate() {
   if (!ctx) return; // stayed inactive (retireLegacy): the window file is the old extension's
+  if (remote) remote.dispose(); // stops this window's remote watch: another window starts its own
   for (const f of [WINDOW_FILE, TABS_FILE]) {
     try {
       fs.unlinkSync(f);

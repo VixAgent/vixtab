@@ -3,8 +3,8 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { type Args, has, parseArgs, str } from "../core/args.ts";
 import { parseRows, withCurrentProtocol } from "../core/board.ts";
-import { boardDir, boardKind, boardWhere, commitOnBoard, createBoard, isLegacy, syncBoard } from "../core/boardstore.ts";
-import { type Config, defaultHome, idPattern, loadConfig, mainRef } from "../core/config.ts";
+import { boardDir, boardKind, boardWhere, commitOnBoard, createBoard, isLegacy, readBoardFile, syncBoard } from "../core/boardstore.ts";
+import { type Config, defaultHome, idPattern, isOwnId, loadConfig, mainRef } from "../core/config.ts";
 import { commitOnMainHeld, locksOf } from "../core/mainline.ts";
 import { git, gitOk } from "../core/run.ts";
 import { fail, native } from "../core/util.ts";
@@ -46,10 +46,12 @@ export async function board(argv: string[]): Promise<void> {
       const parts = name.split("/");
       if (isAbsolute(name) || /^[a-z]:/i.test(name) || parts.some((p) => !p || p === "." || p === ".." || p.toLowerCase() === ".git"))
         fail(`board write: '${name}' must be a relative path inside the board`, 2);
-      if (/^readme\.md$/i.test(name) || new RegExp(`^${idPattern(c)}[-.]`).test(name))
-        fail(`board write: ${name} belongs to the vixtab ticket commands (README.md holds the table, ${c.prefix}… files are tickets)`, 2);
-      const text = readFileSync(file === "-" ? 0 : file, "utf8");
+      // A ticket's file: an own id (T-001-…), or an outside id (JOB-12-…) that has a row on the board.
       syncBoard(c);
+      const id = new RegExp(`^(${idPattern(c)})[-.]`).exec(name)?.[1];
+      if (/^readme\.md$/i.test(name) || (id && (isOwnId(c, id) || parseRows(c, readBoardFile(c, "README.md") ?? "").some((r) => r.id === id))))
+        fail(`board write: ${name} belongs to the vixtab ticket commands (README.md holds the table, ${c.prefix}… files and those of ids on the board are tickets)`, 2);
+      const text = readFileSync(file === "-" ? 0 : file, "utf8");
       const sha = await commitOnBoard(c, `tickets: write ${name}`, () => ({ [name]: text }));
       console.log(sha ? `Wrote ${name} on the board (${boardWhere(c)}).` : `${name} is unchanged on the board.`);
       return;
@@ -90,7 +92,7 @@ async function migrate(c: Config, a: Args): Promise<void> {
   const dry = has(a, "dry-run"), keep = has(a, "keep-on-main"), force = has(a, "force");
   const ref = mainRef(c), B = boardDir(c), cfgTarget = join(c.home, CONFIG);
   // Every write to a legacy board takes "merge-main": while it is held, nothing lands on the board between import and removal.
-  const release = dry ? () => {} : await locksOf(c).take("merge-main", Infinity, "board migrate");
+  const release = dry ? () => {} : await locksOf(c).take("merge-main", Infinity, "board migrate", { queue: true });
   try {
     gitOk(c.repo, "fetch", "-q", c.remote, c.branch);
     const sha = gitOk(c.repo, "rev-parse", ref).trim();

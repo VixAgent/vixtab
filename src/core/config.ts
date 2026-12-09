@@ -3,8 +3,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import { cpus, totalmem } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { CAP_MODES, type CapMode } from "../platform/memcap.ts";
 import { git } from "./run.ts";
-import { fail, longPath, norm, parseSizeMB } from "./util.ts";
+import { fail, longPath, norm, parseDurationSec, parseSizeMB } from "./util.ts";
 
 export type Config = {
   /** Main checkout (worktrees share its .git). */
@@ -43,7 +44,23 @@ export type Config = {
    * `inWindowMax` and `perWindowMax` are per-project overrides; null = each window's own setting vixtab.maxTabsPerWindow (6).
    */
   tabs: { mode: "auto" | "windows" | "columns"; inWindowMax: number | null; columnsMax: number; perWindowMax: number | null };
-  heavy: { slots: number; memMB: number; headroomMB: number; maxCpu: number; maxCommit: number };
+  /** cap: how runs are memory-capped on Linux ("auto" = systemd scope, else a delegated cgroup v2, else prlimit; see memcap.ts). */
+  heavy: { slots: number; memMB: number; headroomMB: number; maxCpu: number; maxCommit: number; cap: CapMode };
+  /**
+   * Headless runs (`session open --headless`). memMB: memory cap of each run, with heavy.cap's mechanism; null = not capped.
+   * max: at most this many alive at once (0 = no cap of their own). merge: who merges a headless ticket session's work —
+   * "session" (it runs ticket merge and done itself, like a tab) or "runner" (it only commits and writes its Answer; the
+   * program that started it runs ticket finish after it exits).
+   */
+  headless: { memMB: number | null; max: number; merge: "session" | "runner" };
+  /**
+   * ticket merge / finish. pre: run the test command first without the "merge-main" lock, then only re-test under it when main
+   * or the branch moved meanwhile (false: one locked phase, as before). testTimeoutSec: the test command is stopped (its whole
+   * process tree) after this long, the merge exits 124; 0 = no limit. heavy: each test run waits for a heavy slot of the
+   * machine first (src/core/heavy.ts) and holds it while it runs. memMB: memory cap of each test run, with heavy.cap's
+   * mechanism; null = not capped (low CPU priority only).
+   */
+  merge: { pre: boolean; testTimeoutSec: number; heavy: boolean; memMB: number | null };
 };
 
 const clamp = (x: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, x));
@@ -83,7 +100,7 @@ export function loadConfig(cwd = process.cwd()): Config {
   }
   const env = process.env;
   const totalMB = Math.round(totalmem() / 1048576);
-  const s = raw.sessions ?? {}, h = raw.heavy ?? {}, t = raw.tabs ?? {};
+  const s = raw.sessions ?? {}, h = raw.heavy ?? {}, t = raw.tabs ?? {}, hl = raw.headless ?? {}, mg = raw.merge ?? {};
   const remote = raw.remote ?? "origin";
   // "home" counts only in the project's own config: a config found in the home cannot move it. Long form, like the repo:
   // worktree paths, `board path` and the process matching of `procs` all start from it.
@@ -99,6 +116,19 @@ export function loadConfig(cwd = process.cwd()): Config {
   const ram = num(env.VIXTAB_MAX_RAM, s.maxRam ?? 0.92), maxRam = ram > 1 ? ram / 100 : ram; // 0.92 or 92
   const sessionPrefix = env.VIXTAB_SESSION_PREFIX || raw.sessionPrefix || folderPrefix(basename(repo));
   if (!/^[A-Za-z0-9]{1,8}$/.test(sessionPrefix)) fail(`sessionPrefix must be 1 to 8 letters or digits, got '${sessionPrefix}'`, 2);
+  const cap = String(env.VIXTAB_HEAVY_CAP || h.cap || "auto");
+  if (!(CAP_MODES as readonly string[]).includes(cap)) fail(`heavy.cap must be one of ${CAP_MODES.join(", ")}, got '${cap}'`, 2);
+  const headlessMem = env.VIXTAB_HEADLESS_MEM || hl.mem;
+  const headlessMerge = String(env.VIXTAB_HEADLESS_MERGE || hl.merge || "session");
+  if (headlessMerge !== "session" && headlessMerge !== "runner") fail(`headless.merge must be session or runner, got '${headlessMerge}'`, 2);
+  const timeoutRaw = env.VIXTAB_MERGE_TEST_TIMEOUT || (mg.testTimeout ?? "30m");
+  const testTimeoutSec = parseDurationSec(timeoutRaw);
+  if (testTimeoutSec === null) fail(`merge.testTimeout must be a duration such as 45m, 2h, 900s or a number of seconds (0 = none), got '${timeoutRaw}'`, 2);
+  const mergeHeavyRaw = env.VIXTAB_MERGE_HEAVY ?? "";
+  const mergeHeavy = /^(0|false|no|off)$/i.test(mergeHeavyRaw) ? false : /^(1|true|yes|on)$/i.test(mergeHeavyRaw) ? true : mg.heavy !== false;
+  const mergeMemRaw = env.VIXTAB_MERGE_MEM || mg.mem;
+  const mergeMemMB = mergeMemRaw ? parseSizeMB(String(mergeMemRaw), 0) : null;
+  if (mergeMemRaw && !mergeMemMB) fail(`merge.mem must be a size such as 8G or 4096M, got '${mergeMemRaw}'`, 2);
   return {
     repo,
     configFile,
@@ -138,7 +168,10 @@ export function loadConfig(cwd = process.cwd()): Config {
       headroomMB: num(env.VIXTAB_HEAVY_HEADROOM_MB, h.headroomMB ?? 4096),
       maxCpu: num(env.VIXTAB_MAX_CPU, h.maxCpu ?? 0.85),
       maxCommit: num(env.VIXTAB_MAX_COMMIT, h.maxCommit ?? 0.85),
+      cap: cap as CapMode,
     },
+    headless: { memMB: headlessMem ? parseSizeMB(String(headlessMem), 0) || null : null, max: num(env.VIXTAB_HEADLESS_MAX, hl.max ?? 2), merge: headlessMerge },
+    merge: { pre: mg.pre !== false, testTimeoutSec, heavy: mergeHeavy, memMB: mergeMemMB },
   };
 }
 
@@ -159,15 +192,51 @@ export function sessionLabel(c: Config, name: string): string {
 /** The name inside a tab label of this project (T-001 for VE-T-001); other labels as they are. */
 export const labelName = (c: Config, label: string) => (label.startsWith(`${c.sessionPrefix}-`) && label.length > c.sessionPrefix.length + 1 ? label.slice(c.sessionPrefix.length + 1) : label);
 
-/** Ticket ids look like T-001 (prefix + at least `digits` digits). */
-export const idPattern = (c: Config) => `${c.prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\d{${c.digits},}`;
+/**
+ * Ticket ids: the board's own, numbered by `ticket new` (prefix + at least `digits` digits: T-001), or an id kept from an outside
+ * system (`ticket new --id`): a capital letter, capitals or digits, "-", a number (JOB-12).
+ */
+export const ownIdPattern = (c: Config) => `${c.prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\d{${c.digits},}`;
+export const OUTSIDE_ID = "[A-Z][A-Z0-9]*-[0-9]+";
+export const idPattern = (c: Config) => `(?:${ownIdPattern(c)}|${OUTSIDE_ID})`;
 export const isId = (c: Config, s: string | undefined) => !!s && new RegExp(`^${idPattern(c)}$`).test(s);
+/** An id of the board's own numbering (T-001), not one kept from an outside system. */
+export const isOwnId = (c: Config, s: string | undefined) => !!s && new RegExp(`^${ownIdPattern(c)}$`).test(s);
 export function requireId(c: Config, s: string | undefined): string {
-  if (!isId(c, s)) fail(`ticket id must look like ${c.prefix}${"0".repeat(c.digits - 1)}1, got '${s ?? ""}'`, 2);
+  if (!isId(c, s)) fail(`ticket id must look like ${c.prefix}${"0".repeat(c.digits - 1)}1 (or an outside id such as JOB-12), got '${s ?? ""}'`, 2);
   return s!;
 }
-export const idNumber = (c: Config, id: string) => Number(id.slice(c.prefix.length));
+/** The number of an own id (T-012 → 12); NaN for an outside id. */
+export const idNumber = (c: Config, id: string) => (isOwnId(c, id) ? Number(id.slice(c.prefix.length)) : NaN);
+/**
+ * A ticket's number for its port (ports.base + n) and {n} in the config's env: an own id's number, or for an outside id a stable
+ * number from 1000 to 9999 taken from its name, clear of a board's own numbers.
+ */
+export function ticketNumber(c: Config, id: string): number {
+  if (isOwnId(c, id)) return idNumber(c, id);
+  let h = 0x811c9dc5;
+  for (const ch of id) h = Math.imul(h ^ ch.charCodeAt(0), 0x01000193) >>> 0;
+  return 1000 + (h % 9000);
+}
+/** Board order: own ids by number, then outside ids by name and number (JOB-2 before JOB-10). */
+export function compareIds(c: Config, x: string, y: string): number {
+  const ox = isOwnId(c, x), oy = isOwnId(c, y);
+  if (ox && oy) return idNumber(c, x) - idNumber(c, y);
+  if (ox !== oy) return ox ? -1 : 1;
+  return x.localeCompare(y, "en", { numeric: true });
+}
 export const formatId = (c: Config, n: number) => `${c.prefix}${String(n).padStart(c.digits, "0")}`;
 export const worktreeOf = (c: Config, id: string) => `${c.home}/wt-${id}`;
-export const branchOf = (id: string) => `vixtab/${id}`;
+/** Where a claim lives: <locks>/tickets/<id>/claim.json (session, time, host, branch). */
+export const claimDir = (c: Config, id: string) => join(c.locks, "tickets", id);
+/** The branch a ticket's worktree gets when claim is not given --branch. */
+export const defaultBranch = (id: string) => `vixtab/${id}`;
+/** A ticket's branch: the one its claim recorded (claim --branch job/abc-12), else vixtab/<id>. */
+export function branchOf(c: Config, id: string): string {
+  try {
+    const b = JSON.parse(readFileSync(join(claimDir(c, id), "claim.json"), "utf8")).branch;
+    if (typeof b === "string" && b) return b;
+  } catch {}
+  return defaultBranch(id);
+}
 export const mainRef = (c: Config) => `${c.remote}/${c.branch}`;

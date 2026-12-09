@@ -14,6 +14,8 @@ Linux and in Git Bash on Windows). User goal / extra instructions: $ARGUMENTS
 - Already orchestrating in this session (tabs open, a waiter running) and invoked again ⇒ treat it as a status request:
   `vt ticket list`, report, add the new goal's tickets if one is given, and keep going. Never dispatch a ticket twice.
 - `vt doctor --brief`. Report any FAIL line with its fix to the user; do not work around it.
+  WARN `pkg cache` (the package cache is on another volume than the worktrees) ⇒ tell the user the fix it prints; it is a
+  machine setting: do not change it yourself. WARN `worktrees` with leftovers ⇒ suggest `vt worktree prune` (`--dry-run` first).
 - "no board" ⇒ ask the user, then `vt init` (creates the private board and its config outside the repository; nothing is
   committed or pushed).
 - A warning "this board is on <remote>/<branch>, published with your code" ⇒ a board made by an older VixTab. `vt ticket list`:
@@ -99,3 +101,22 @@ for the tickets still running, so nothing is missed while you work; then handle 
 All tickets done ⇒ stop your background tasks (`vt watch ram` and `vt watch usage` never exit on their own while all is well), `vt procs orphans --kill`,
 `git pull --ff-only` in your checkout (merges went to the remote), run the project's test command once on the result, then tell
 the user one line per ticket (id, title, result) and the test result.
+
+## 6. Headless orchestrator
+Your first prompt says you run headless (`vt orchestrator run --headless`): no VS Code, and a program reads your answers, one
+turn at a time. These rules replace the steps above that need tabs, SendMessage or background tasks:
+- Each later turn is ONE event: `[wait] done T-001` (the events of `vt wait`), `[events] <seq> <time> <type> <id> …` (a line of
+  `vt events`) or `[stdin] <line>` (a request from the program: split a job, route a question, wait for an overlapping job).
+  Handle it as step 3 says, then end the turn.
+- Start no background task (`vt wait`, `vt watch ram`, `vt watch usage`, `vt usage wait`, run_in_background): the turn ends
+  with your last message and they would stop with it. VixTab brings the next event, waits for the usage limit itself, and runs
+  no turn while nothing happens.
+- Dispatch headless: `vt session open <ID> <ID> … --headless --wait-gate`. A headless session gets its ticket in its prompt:
+  no SendMessage. `done <ID>` needs no close. `exit <ID> <code>`: its run ended; `vt ticket list` says whether it finished,
+  asked, or stopped early (then `vt session resume <ID>`, or `vt ticket release <ID>` and requeue).
+- `ask <ID> #n`: `vt ticket answer <ID> "<answer>"` also resumes the headless session with the answer. A question only a person
+  can answer: put it in your last message as `QUESTION <ID>: <question>`; the answer comes back as a stdin line.
+- End every answer with one short line that says what you did or decided (`dispatched T-004 T-005`, `answered T-003`,
+  `nothing to do`): a program reads it.
+- Hand-over: when your context gets large VixTab asks you for a note; reply with the note only, and a new session continues
+  from it. Do not open an Orchestrator-2 session yourself.

@@ -1,9 +1,9 @@
 // vixtab usage — the Claude account's plan usage (what /usage shows), the usage limit, and a waiter for the limit to reset.
 import { has, parseArgs, str } from "../core/args.ts";
 import {
-  DEFAULT_LIMIT, type Limit, type Usage, inTime, localTime, overLimit, overLine, parseLimit, pct, readUsage, resets, saveLimit, savedLimit, shortLine, usageLimit,
+  DEFAULT_LIMIT, type Usage, localTime, overLimit, overLine, parseLimit, pct, readUsage, resets, saveLimit, savedLimit, usageLimit, waitBelowLimit,
 } from "../core/usage.ts";
-import { VixError, sleep } from "../core/util.ts";
+import { VixError } from "../core/util.ts";
 
 export const HELP = `vixtab usage — the Claude account's usage, read like Claude Code's /usage (no other tool needed)
 
@@ -69,37 +69,5 @@ async function waitBelow(argv: string[]): Promise<void> {
   const a = parseArgs(argv, ["limit", "every"]);
   const limit = str(a, "limit") ? parseLimit(str(a, "limit")) : usageLimit();
   const every = Math.max(30, Number(str(a, "every") ?? 300)) * 1000;
-  let until = 0, waitingFor: Limit[] = [], told = false;
-  while (true) {
-    // Sleep in short steps: one long timer can fire late after the machine slept.
-    if (Date.now() < until) {
-      await sleep(Math.min(every, until - Date.now()));
-      continue;
-    }
-    let u: Usage | null = null, why = "";
-    try {
-      const r = await readUsage({ maxAgeMs: 0 });
-      // A reading from before the reset says nothing about now.
-      if (r.stale) why = r.stale;
-      else u = r;
-    } catch (e) {
-      if (!(e instanceof VixError)) throw e;
-      why = e.message;
-    }
-    if (!u) {
-      // Unknown now (an idle machine lets the access token expire), but every limit we waited for has reset by now.
-      if (waitingFor.length && waitingFor.every((l) => l.resetsAt && l.resetsAt <= Date.now()))
-        return void console.log(`below the limit: ${waitingFor.map((l) => `${l.label} reset at ${localTime(l.resetsAt!)}`).join(", ")} (usage unknown now: ${why})`);
-      until = Date.now() + every;
-      continue;
-    }
-    const over = overLimit(u, limit);
-    if (!over.length) return void console.log(`below the limit (${limit} %): ${shortLine(u)} — ${localTime(Date.now())}`);
-    waitingFor = over;
-    const reset = Math.max(...over.map((l) => l.resetsAt ?? 0));
-    // A minute after the reset, so the new window has started; no reset time ⇒ read again after --every.
-    until = reset > Date.now() ? reset + 60_000 : Date.now() + every;
-    if (!told) console.log(`waiting: ${over.map((l) => overLine(l, limit)).join("; ")} — next reading in ${inTime(until - Date.now())}`);
-    told = true;
-  }
+  console.log(await waitBelowLimit({ limit, everyMs: every, say: (l) => console.log(l) }));
 }

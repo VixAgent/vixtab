@@ -139,3 +139,28 @@ describe("other modes", () => {
     expect(await chooseWindow(config(), REPO, true, io(100, { 100: [9, 6] }).fake)).toEqual({ win: 100, stack: false, max: 0 });
   });
 });
+
+describe("projectOnly (remote open and accept from a window of another project)", () => {
+  /** The caller (100, pinned like the VS Code extension's commands) shows another folder; `more` are the other windows. */
+  const fromOther = (ws: Record<number, [number, number, number?]>, more: WindowInfo[], canOpen = true) => {
+    const { fake, opened } = io(100, { 100: [1, 6], ...ws }, { pinned: true, canOpen });
+    return { fake: { ...fake, windows: () => [win(100, "main", "/work/other"), ...more] }, opened };
+  };
+  test("the caller's window when it shows the project, pinned as before", async () => {
+    expect(await chooseWindow(config(), REPO, false, io(100, { 100: [1, 6] }, { pinned: true }).fake, true)).toEqual({ win: 100, stack: false, max: 6 });
+  });
+  test("else the project's main window below its cap, then its ticket windows, never the caller's", async () => {
+    const a = fromOther({ 200: [2, 6, 2], 300: [0, 6] }, [win(200, "main"), win(300, "tickets")]);
+    expect(await chooseWindow(config(), REPO, false, a.fake, true)).toEqual({ win: 200, stack: false, max: 6 });
+    const b = fromOther({ 200: [6, 6, 3], 300: [1, 6] }, [win(200, "main"), win(300, "tickets")]);
+    expect((await chooseWindow(config(), REPO, false, b.fake, true)).win).toBe(300);
+    expect((await chooseWindow(config(), REPO, false, fromOther({ 300: [1, 6] }, [win(300, "tickets")]).fake, true)).win).toBe(300);
+  });
+  test("no window of the project: a new ticket window of it; if that cannot open, exit 6 (the caller's window is no use)", async () => {
+    const a = fromOther({}, []);
+    expect(await chooseWindow(config(), REPO, false, a.fake, true)).toEqual({ win: 900, stack: true, max: 6 });
+    expect(a.opened).toEqual([900]);
+    expect(await exitCode(chooseWindow(config(), REPO, false, fromOther({}, [], false).fake, true))).toBe(6);
+    expect((await chooseWindow(config(), REPO, false, fromOther({}, []).fake)).win).toBe(100); // without projectOnly: as before
+  });
+});

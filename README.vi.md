@@ -35,8 +35,38 @@ worktree git riêng và vào nhánh `main` qua hàng đợi gộp có chạy tes
   đóng khi hết tab. Mở tab không gọi model nên không tốn token, và không phải bấm cho phép tin cậy thư mục khi thư mục đang mở
   trong VS Code. Phiếu đơn giản có thể chạy trên mô hình rẻ hơn (`vixtab ticket new … --model sonnet`) cho riêng tab đó; mô hình
   mặc định của bạn được giữ nguyên.
-- **Song song không xung đột.** Khoá nguyên tử, mỗi phiếu một worktree và một nhánh, hàng đợi gộp tuần tự: rebase, chạy test,
-  rồi mới đẩy; trạng thái ✅ DONE chỉ được ghi sau khi mã đã lên `main`. Test đỏ không bao giờ vào `main`.
+- **Song song không xung đột.** Khoá nguyên tử, mỗi phiếu một worktree và một nhánh, hàng đợi gộp tuần tự, đến trước gộp
+  trước: rebase, chạy test, rồi mới đẩy; trạng thái ✅ DONE chỉ được ghi sau khi mã đã lên `main`. Test đỏ không bao giờ vào
+  `main`. Phiếu giữ được mã và nhánh do hệ thống khác đặt (`ticket new … --id JOB-12`, `ticket claim JOB-12 --branch job/abc-12
+  --from origin/dev`).
+- **Kiểm thử song song, chỉ giữ khoá khi đẩy.** Khi có lệnh kiểm thử, `ticket merge` (và `ticket finish`) fetch, rebase lên
+  `main` rồi chạy kiểm thử **ngoài** khoá `merge-main` (giai đoạn `pre`): nhiều phiếu kiểm thử cùng lúc, kết quả đỏ không phải
+  xếp hàng. Sau đó lệnh xếp hàng lấy khoá và fetch lại: `main` vẫn là commit vừa kiểm thử và nhánh không đổi thì đẩy ngay;
+  ngược lại thì rebase lên `main` mới và kiểm thử lại trong khoá (giai đoạn `locked`). Commit được đẩy luôn đã qua kiểm thử
+  trên đúng `main` mà nó vào. `--no-pre` (hoặc `"merge": { "pre": false }`) giữ 1 giai đoạn trong khoá như trước. Lệnh kiểm
+  thử nhận `VIXTAB_PHASE` (`pre` hoặc `locked`), `VIXTAB_BASE` (commit `main` vừa rebase lên), `VIXTAB_TESTED` (commit đã
+  qua `pre`; chỉ có khi kiểm thử lại trong khoá) và `VIXTAB_CHANGED_FILES` (tệp liệt kê các tệp phiếu thay đổi so với
+  `VIXTAB_BASE`, mỗi dòng 1 tệp, gồm cả tệp bị xoá và đổi tên; tệp này nằm trong thư mục git của worktree), để cổng kiểm thử
+  của dự án bỏ qua phần phiếu không chạm tới.
+- **Kiểm thử treo không giữ hàng đợi.** Mỗi lượt kiểm thử bị dừng sau `merge.testTimeout` (mặc định `30m`; nhận `45m`, `2h`,
+  `900s`, số giây, `0` = không giới hạn; `VIXTAB_MERGE_TEST_TIMEOUT`, `--test-timeout <thời lượng>`), cùng mọi tiến trình nó
+  đã mở (`taskkill /T /F` trên Windows; nơi khác: cả nhóm tiến trình, SIGTERM rồi SIGKILL sau 5 giây). Lệnh merge in
+  `Tests timed out after 30m (pre) — NOT pushed to main.`, nhả khoá, không đẩy gì và thoát với mã 124. Cuối mỗi lần merge có
+  1 dòng thời gian từng bước, ví dụ `merge timings: wait-slot 1m10s, tests-pre 12m04s, wait-lock 3m12s, tests-locked skipped
+  (main unchanged), push 4s, total 16m32s` (`tests-pre`: giai đoạn trước khoá, gồm cả fetch và rebase; `wait-slot`: thời gian
+  chờ ô nặng); sự kiện `merged`, `failed` ghi cùng các số này, tính bằng giây (`timings`, có `waitSlot`).
+- **Nhiều phiếu merge cùng lúc không làm quá tải máy.** Mỗi lượt kiểm thử của merge (cả 2 giai đoạn, cả `ticket finish`) chờ 1
+  ô nặng của máy, dùng chung với `vixtab heavy` và mọi dự án khác, rồi giữ ô tới khi lượt kiểm thử kết thúc (đạt, đỏ hay quá
+  giờ). Khi phải chờ, lệnh in 1 dòng nêu lý do (hết ô, RAM, CPU). Giai đoạn `pre` chờ ngoài mọi khoá; giai đoạn `locked` chờ
+  trong khi giữ `merge-main` và in rõ điều đó. Kiểm thử chạy ở mức ưu tiên CPU thấp, mặc định không giới hạn bộ nhớ (cổng
+  kiểm thử đã đạt trước đây không được đỏ vì giới hạn mới); `"merge": { "mem": "8G" }` đặt giới hạn theo cơ chế của
+  `heavy.cap`, hạn giờ kiểm thử vẫn dừng toàn bộ lượt chạy. `--no-heavy`, `"merge": { "heavy": false }` hoặc
+  `VIXTAB_MERGE_HEAVY=0` cho chạy ngay. Không bọc `ticket merge` trong `vixtab heavy`; `vixtab heavy` hay merge chạy bên trong
+  1 lượt đang giữ ô (biến `VIXTAB_HEAVY_SLOT` ghi tên ô) không lấy thêm ô thứ 2.
+- **Lỗi mạng được báo rõ.** Fetch và push được thử lại 3 lần (sau 1, 2, 4 giây) khi không tới được remote; vẫn lỗi thì
+  `ticket merge` in lệnh git và thông báo của git, nhả khoá, không đẩy gì và thoát với mã 9. `ticket done` từ chối (mã thoát 2)
+  khi nhánh của phiếu còn commit chưa có trên `main`, thoát với mã 9 khi không fetch được `main`; `done --force` vẫn đánh dấu
+  xong, không đẩy, giữ lại nhánh.
 - **Bảng phiếu riêng trên máy.** Phiếu, câu hỏi và câu trả lời nằm trong một repo git trên máy bạn, cạnh dự án, không bao giờ
   được đẩy lên: remote chỉ nhận mã.
 - **Các phiên chờ nhau theo ràng buộc, chỉ khi thật cần.** Mặc định các phiếu chạy song song, và phiên đang chờ không tốn token.
@@ -48,20 +78,71 @@ worktree git riêng và vào nhánh `main` qua hàng đợi gộp có chạy tes
   hỏi cửa sổ nào; các lệnh mở của 1 dự án chỉ chờ nhau vài giây lúc kiểm cổng
   tài nguyên, theo thứ tự đến (`vixtab session queue` cho xem hàng chờ). Một phiên phiếu cũng có thể tự chờ phiếu khác
   (`vixtab wait --as T-005 T-003`).
+- **Sự kiện máy đọc được.** Mỗi thay đổi của phiếu hoặc phiên ghi thêm 1 dòng JSON vào `<home>/events.jsonl`
+  (`claimed`, `session_started`, `ask`, `answered`, `merged`, `pushed`, `done`, `failed`, `exit`, `released`), với `seq`
+  tăng đều từng 1 kể cả khi nhiều tiến trình cùng ghi. Chương trình báo tiến độ sang hệ thống khác đọc tệp này bằng
+  `vixtab events --since <seq> --follow --json` thay vì đọc markdown của bảng phiếu. Tệp xoay vòng ở 10 MB, giữ 1 tệp cũ.
+- **Đếm token theo phiếu.** `vixtab ticket usage <id> [--json]` cộng token của mọi phiên của phiếu (input, output, ghi cache,
+  đọc cache, số lượt), theo từng phiên và tổng: phiên headless lấy từ dòng `result` của `stream.jsonl`, tab lấy từ transcript
+  của Claude Code, kể cả transcript của sub-agent. Chỉ đọc transcript, chỉ in con số.
+- **Theo dõi job chạy ở máy khác.** Kết nối 1 nguồn job (ứng dụng web chạy job cho bạn trên máy khác) bằng
+  `vixtab remote connect <url>`; token được đọc từ stdin, lưu trong tệp chỉ người dùng hiện tại đọc được và không bao giờ
+  được in ra. `vixtab remote watch` theo dõi mọi thay đổi (mỗi máy 1 tiến trình, khởi động lại vẫn nhận đủ thay đổi đã lỡ),
+  `remote show` và `remote log` cho xem trạng thái, tóm tắt, commit và log. `vixtab remote open <id>` mở kết quả của job
+  trên máy bạn: worktree trên nhánh của job, tệp `.vixtab-result.md` và 1 tab Claude có sẵn lời nhắc, dùng tài khoản Claude
+  của bạn, không mở cổng nào. Tab mở trong cửa sổ VS Code của bản clone (cửa sổ chính của nó, nếu không có thì cửa sổ phiếu),
+  dù lệnh chạy từ cửa sổ nào; `--trust` trả lời 1 lần câu hỏi tin cậy thư mục của Claude Code khi bản clone chưa được tin cậy.
+  Giao thức để nguồn job nào cũng làm được: [docs/remote-protocol.md](docs/remote-protocol.md).
+- **Job từ xa ngay trong VS Code.** Khi đã kết nối nguồn job, cửa sổ VS Code đầu tiên thấy chưa có `remote watch` sẽ tự chạy 1
+  tiến trình (dừng theo cửa sổ đó, cửa sổ khác tiếp quản; các cửa sổ còn lại đọc bộ nhớ đệm của nó). Bảng VixTab có nhóm
+  **Remote jobs**: các job trong 14 ngày gần nhất với trạng thái, kết quả, nhánh; mở 1 job để xem tóm tắt, commit, pull request,
+  token, thời gian chạy, các phiên và các quyết định. Mỗi job có **Open result**, **Open on the web** và **Show log** (kênh output
+  theo dõi log khi job đang chạy). Job `done`, `failed`, `cancelled` (kể cả bị từ chối) hoặc chờ bạn trả lời (`needs-answer`) có
+  1 thông báo kèm nút *Open result*, *Open on the web*; chỉ 1 cửa sổ hiện thông báo, ưu tiên cửa sổ đang dùng (tắt bằng
+  `vixtab.remote.notify`). Extension không đọc token: mọi việc đi qua lệnh `vixtab remote …`.
+- **Mở lại chính phiên của job trong tab của bạn.** Khi máy chạy job còn giữ transcript của phiên làm việc
+  (`transcript: true`), `remote open` xin transcript đó, chờ tải lên tối đa 3 phút, kiểm SHA-256 rồi nhập thành 1 phiên của
+  bản clone trên máy bạn: tab hiện lời nhắc, câu trả lời và lệnh của job, câu hỏi tiếp theo chạy với ngữ cảnh đó bằng tài
+  khoản của bạn. Lời nhắc có sẵn nói rõ đường dẫn worktree đã đổi. Bước nào hỏng thì tab mở trên `.vixtab-result.md` như trước
+  và kết quả in ra lý do (`transcript: not used — …`). `vixtab session import <tệp.jsonl[.gz]> --cwd <thư mục> --label <nhãn>`
+  chỉ làm bước nhập. Định dạng transcript của Claude Code không công khai: `vixtab doctor` kiểm lại sau mỗi lần Claude Code
+  cập nhật.
+- **Chạy trên máy bạn các job nguồn job giao cho máy này.** `vixtab remote watch --jobs` liệt kê mỗi job được giao 1 lần
+  (`--json`: mỗi job 1 dòng `{"type":"job", …}`) và không tự khởi động gì. `vixtab remote accept <id>` tạo phiếu `<id>` với lời
+  nhắc của job làm yêu cầu, nhận phiếu trên nhánh của job tính từ `<remote>/<base>`, rồi mở 1 tab nhãn `<prefix>-<id>` có sẵn lời
+  nhắc (chưa gửi) kèm chỗ làm việc và cách kết thúc (`merge`, `pr` hoặc `push-branch`). Khi tab còn chạy, `remote watch` báo cho
+  nguồn job các sự kiện `busy`, `idle`, `merged` kèm commit, `pushed`, `usage` (tổng token của phiên và các sub-agent) và
+  `closed`; không gửi lời nhắc, transcript hay mã. `vixtab remote decline <id> [--reason "…"]` báo 1 lần rằng bạn không chạy job đó.
+- **Nhận job được giao ngay trong VS Code.** Tiến trình `remote watch` do extension chạy có thêm `--jobs`. Mỗi job mới được giao
+  cho máy này hiện 1 thông báo (tên job, kho mã) với 3 nút: **Open** chạy `remote accept` (phiếu, worktree trên nhánh của job,
+  1 tab có nhãn với lời nhắc của job nằm sẵn trong ô nhập, chưa gửi), **Later** để lại sau, **Decline** hỏi lý do (không bắt
+  buộc) rồi chạy `remote decline`. Job được giao nằm đầu nhóm **Remote jobs** cho tới khi bạn mở hoặc từ chối; mở rộng 1 job để
+  xem kho mã, nhánh, cách kết thúc và lời nhắc. Khi máy đang bận (cổng tài nguyên: CPU, RAM, hạn mức gói Claude), Open và Open
+  result hỏi bạn có mở tab dù vậy không (`--no-gate`).
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/dependencies-dark.svg"><img src="docs/images/dependencies.svg" alt="Các phiên chờ nhau theo ràng buộc: phiếu phụ thuộc, câu hỏi, tệp dùng chung, cổng tài nguyên" width="100%"></picture>
 
 - **Cổng tài nguyên thay cho trần số phiên.** Chỉ mở tab mới khi RAM đang dùng không quá 92 % (tính cả phần dành cho các tab vừa
-  mở trong 90 giây; đổi bằng `sessions.maxRam`), đồng thời swap, bộ nhớ cam kết (Windows) và CPU đều còn chỗ. Lượt nặng (trọn bộ test, E2E, dựng, trình duyệt) đi qua các ô co giãn có
-  trần bộ nhớ: cgroup trên Linux, Job Object trên Windows.
+  mở trong 90 giây; đổi bằng `sessions.maxRam`), đồng thời swap, bộ nhớ cam kết (Windows) và CPU đều còn chỗ. Lượt nặng (trọn bộ test, E2E, dựng, trình duyệt) đi qua các ô co giãn dùng chung
+  cho mọi dự án trên máy (khoá ở `~/.vixtab/locks`; `vixtab heavy --show` cho biết lượt nào của dự án nào đang giữ ô; lượt
+  kiểm thử của `ticket merge` dùng chung các ô này), có trần bộ nhớ: cgroup trên Linux (không có phiên systemd của người dùng thì dùng cgroup v2 được uỷ quyền, nếu không có thì dùng `prlimit`), Job Object trên Windows.
 - **Canh hạn mức gói Claude.** VixTab tự đọc hạn mức của tài khoản như lệnh `/usage` của Claude Code, không cần cài thêm công
   cụ nào. Khi phiên 5 giờ hoặc hạn mức tuần chạm ngưỡng (mặc định 96 %, chỉnh ở *VixTab: Usage Limit* hoặc
   `vixtab usage limit`), phiên điều phối đóng các tab phiếu nhưng giữ phiếu ở ⏳ DOING, chờ tới giờ đặt lại mà không tốn token,
   rồi mở lại từng phiếu làm tiếp từ chỗ dừng. Panel VixTab có dòng **Claude usage** cho xem hạn mức hiện tại.
 - **Hỏi đáp gọn.** Phiên bị vướng hỏi bằng `vixtab ticket ask`; câu hỏi ghi vào phiếu trên bảng phiếu, phiên điều phối được đánh thức
   và trả lời một lần.
-- **Dọn dẹp an toàn.** `done` từ chối đẩy mã chưa qua test, dừng tiến trình còn chạy trong worktree, gỡ worktree. Không bao giờ
-  dừng VS Code, Claude Code, sshd hay vỏ hệ điều hành.
+- **Dọn dẹp an toàn.** `done` từ chối đẩy mã chưa qua test, dừng tiến trình còn chạy trong worktree, xoá hết thư mục worktree
+  (kể cả `node_modules`; liên kết, junction chỉ bị gỡ, không đụng tới đích). Tệp còn bị giữ mở thì `done` vẫn hoàn tất, báo rõ
+  tệp nào còn lại, mã lỗi, dung lượng; chạy `vixtab worktree prune` sau để xoá nốt. Không bao giờ
+  dừng VS Code, Claude Code, sshd hay vỏ hệ điều hành. `vixtab worktree list` liệt kê từng worktree: trạng thái phiếu, nhánh đã
+  gộp chưa, thay đổi chưa commit, dung lượng và các thư mục build. `vixtab worktree prune` gỡ worktree còn sót (phiếu ✅ DONE,
+  nhánh đã lên `main` mà không ai nhận, thư mục git không còn biết); không bao giờ đụng phiếu ⏳ DOING, ❓ ASK hay worktree còn
+  thay đổi chưa commit hoặc commit chưa lên `main`.
+- **Worktree nhẹ.** `vixtab doctor` cảnh báo khi bộ đệm gói của bun hoặc pnpm nằm khác ổ với các worktree: khi đó mỗi worktree
+  nhận 1 bản chép đầy đủ (đo được 606 MB mỗi worktree, so với khoảng 11 MB khi liên kết cứng), kèm cách sửa (ví dụ
+  `[install.cache] dir = "E:/cache/bun"` trong `~/.bunfig.toml`). Dự án Rust được nhắc dùng chung `CARGO_TARGET_DIR` hoặc
+  sccache thay cho 1 thư mục `target/` riêng ở mỗi worktree. VixTab chỉ phát hiện và hướng dẫn, không tự đổi cài đặt máy.
 - **Chạy trên Linux và Windows.** Một mã nguồn chung, phần riêng của từng hệ điều hành nằm trong 2 tệp nhỏ. Phát hành dạng một
   chương trình chứa sẵn runtime: máy người dùng không cần Bun, Node hay Python.
 
@@ -87,6 +168,48 @@ tab VixTab đã mở và đã đóng; trong terminal là lệnh `vixtab tabs`.
 **Một dự án đã có VixTab chưa, bản nào?** Xem trên bảng VixTab, hoặc chạy `vixtab status` trong thư mục dự án (hoặc lệnh
 *VixTab: Show status*). Lệnh cho biết các phiên Claude Code của dự án có dùng được VixTab không, và phiên bản của CLI, của
 extension (đã cài, và bản mà từng cửa sổ đang chạy), của skill (mỗi tệp skill ghi số phiên bản đã cài nó), cùng bảng phiếu.
+
+**Máy chạy không có VS Code.** `vixtab doctor --headless` và `vixtab status --headless` (tự chọn khi máy không cài VS Code) bỏ
+các mục kiểm extension, tab và kiểm: CLI `claude` chạy được, đã đăng nhập (đọc được hạn mức), thư mục bảng phiếu và worktree
+ghi được, `git fetch` từ remote được, kiểu trần bộ nhớ của `vixtab heavy`. Mã thoát 0 chỉ khi mọi mục đạt. `VIXTAB_CLAUDE_BIN`
+có thể trỏ tới 1 wrapper chạy `claude` dưới user hệ điều hành khác (ví dụ `sudo -u`); doctor chạy thử và báo user đó.
+
+**Chạy phiếu không cần VS Code.** `vixtab session open T-004 --headless` chạy `claude -p --output-format stream-json` ở chế
+độ nền, trong thư mục dự án, với lời nhắc gồm dòng giao phiếu, nội dung phiếu và `--prompt` (nếu có). Lượt chạy qua cùng cổng
+tài nguyên như tab, thêm trần `"headless": { "max": 2 }` trong `vixtab.config.json`. `--max-minutes N` dừng lượt chạy sau
+N phút; `--model`, `--max-turns` được chuyển cho `claude`. Mỗi lượt chạy có số thứ tự riêng và lưu `pid`, `session_id`,
+`stream.jsonl`, `stderr.log`, `exit` trong `<home>/headless/<mã phiếu>/<số lượt>/` (giữ 10 lượt gần nhất). `vixtab wait`
+báo `exit <mã phiếu> <mã thoát>` khi lượt cuối kết thúc; `session list`, `session count`, `vixtab tabs` liệt kê các lượt
+chạy. `vixtab session close <mã phiếu>` chỉ dừng đúng PID đã ghi (nhóm tiến trình trên Linux, job object trên Windows).
+
+**Phiên headless hỏi rồi chạy tiếp với câu trả lời.** Phiên headless có biến `VIXTAB_HEADLESS=1`; skill `vixtab-ticket` cho
+phiên kết thúc ngay sau `vixtab ticket ask`. `vixtab ticket answer <mã phiếu> "…"` ghi câu trả lời và, nếu phiên cuối của
+phiếu là phiên headless đã hỏi, chạy tiếp phiên đó bằng `claude -p --resume <session id>` với câu trả lời làm lời nhắc: 1 lượt chạy
+mới, qua cùng cổng tài nguyên (`--no-resume` chỉ ghi câu trả lời). `vixtab session resume <mã phiếu> [--prompt T]` chạy tiếp
+lượt cuối với lời nhắc bất kỳ; `vixtab ticket claim <mã phiếu> --takeover` (không có `--as`) cũng chạy tiếp phiên headless
+thay vì chờ 1 phiên mới. Khi tài khoản chạm hạn mức dùng, lượt chạy chờ như `vixtab usage wait` rồi tự chạy tiếp 1 lần; chạm
+hạn mức lần thứ 2 được báo là `failed usage`.
+
+**Chương trình chạy phiên tự merge.** Với `"headless": { "merge": "runner" }` (`VIXTAB_HEADLESS_MERGE`; mặc định `session`),
+phiên headless chỉ commit và ghi Answer: `ticket merge`, `ticket done` từ chối chạy trong phiên đó (mã thoát 2). Sau khi phiên
+kết thúc, chương trình đã mở phiên chạy `vixtab ticket finish <mã phiếu> -- <lệnh kiểm thử>`: các bước của `ticket merge`
+(rebase lên main, kiểm thử sau rebase, push; cùng cờ `--no-pre`, `--test-timeout`), rồi các bước của `ticket done`. `--push-branch` chỉ push nhánh của phiếu lên
+remote, không merge vào main, rồi đánh dấu xong. Kiểm thử đỏ: vẫn push nhánh để người xem, main và phiếu giữ nguyên (mã thoát
+3); kiểm thử quá thời hạn cũng tính là đỏ (`tests-failed`, `"timed_out": true`, thông báo bắt đầu bằng `Tests timed out`,
+mã thoát 3). Xung đột rebase: worktree giữ nguyên giữa chừng rebase để 1 phiên khác gỡ (mã thoát 4). `--json` in
+`{ result: merged | pushed | tests-failed | conflict, id, branch, commits: [{ sha, title, files, added, deleted }] }`; khi
+merge, SHA là SHA trên main.
+
+**Phiên điều phối không cần VS Code.** `vixtab orchestrator run --headless` giữ 1 phiên điều phối chạy lâu dài, không cần
+VS Code, và chỉ tốn token khi có sự kiện. Lượt đầu chạy `claude -p` với skill `vixtab-orchestrate` (mục "Headless
+orchestrator") và `--prompt` làm mục tiêu, hoặc nội dung của `--prompt-file`. Mỗi sự kiện sau đó là 1 lượt
+`claude -p --resume <session id>` với sự kiện làm lời nhắc: 1 dòng trên stdin, sự kiện của `vixtab wait` cho các phiếu chưa
+xong (`--wait`), hoặc 1 dòng của `vixtab events` (`--events`). Không có sự kiện thì không chạy lượt nào. Mỗi lượt in 1 dòng
+JSON ra stdout (`seq`, `event`, `answer`, `kind`, `source`, `session_id`, `context_tokens`). Khi ngữ cảnh của phiên (đọc từ
+transcript) chạm `--handover-at` (mặc định 120000 token), phiên viết ghi chú bàn giao và 1 phiên mới chạy tiếp từ ghi chú đó.
+Không lượt nào bắt đầu khi tài khoản đã chạm hạn mức dùng; cổng tài nguyên đóng chỉ làm lượt chờ tối đa `--wait-gate` giây.
+SIGTERM, SIGINT hoặc `vixtab orchestrator stop` dừng gọn: sự kiện của lượt đang dở được giữ lại, lần chạy sau tiếp tục cùng
+phiên (`--new` mở phiên mới). `vixtab orchestrator status` cho biết phiên, số lượt và hàng đợi.
 
 Phạm vi được lưu lại, nâng cấp không làm đổi. Đổi trong *Settings ▸ VixTab: Skills Scope* hoặc bằng
 `vixtab skills scope global|project`. Ở cả hai phạm vi, skill điều phối không tự chạy chỉ vì gặp một từ chung chung như "điều phối":

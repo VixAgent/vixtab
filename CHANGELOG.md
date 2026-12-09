@@ -1,5 +1,241 @@
 # Changelog
 
+## 0.11.0 — 2026-12-09
+
+- **`ticket done` no longer leaves `node_modules` behind on Windows; run `vixtab worktree prune` once to reclaim the space
+  of worktrees left by older versions.** When `git worktree remove` stopped half way (a file still locked, a path past 260
+  characters), done kept every real file of the worktree: measured on one machine, 97 folders and about 25 GB, most of it
+  `node_modules`. Now `git worktree remove` runs with `core.longpaths` on Windows, and whatever it leaves is deleted too
+  (`ticket done`, `ticket release` of a clean worktree, `worktree prune`): links and junctions unlinked, never followed (their
+  targets in the package cache or the main checkout stay intact), `\\?\` paths, read-only files made writable, locked files
+  tried again for a few rounds (processes inside stopped again, 2 s apart). A missing `.git` file ("validation failed") counts
+  as a half remove instead of 30 s of retries and an error. What still stays is one WARNING: the folder, the files and size
+  that stayed, the first 3 failing paths with their error codes (EBUSY, EPERM, ENAMETOOLONG…), and the fix. `ticket done`
+  still succeeds; its `done` event gets `leftover: { files, bytes }`.
+- **`ticket merge` tests in a heavy slot of the machine.** Each test run of a merge (the `pre` and the `locked` phase, and
+  `ticket finish`, `--push-branch` included) first waits for a heavy slot of the machine-wide pool that `vixtab heavy` uses,
+  and holds it until the run ends: green, red, timed out or on an error. A burst of finished tickets of every project no
+  longer starts more test runs than the machine holds. Waiting prints one line with the reason (`== Waiting for a heavy slot
+  of this machine (no lock held): all 2 slot(s) of this machine busy (…)`, or RAM, CPU); the `locked` phase waits holding
+  `merge-main` and says so. The time goes into the timings line (`wait-slot 1m10s`, left out of `tests-pre` and
+  `tests-locked`) and the events' `timings.waitSlot`. The slot's admission counts the run at `merge.mem`, else `heavy.mem`.
+  `--no-heavy` on `ticket merge` and `ticket finish`, `"merge": { "heavy": false }` or `VIXTAB_MERGE_HEAVY=0` start at once.
+- **The merge's tests run at low CPU priority; `merge.mem` caps them.** No memory cap by default (a gate that passed before
+  must not start failing because of a cap). `"merge": { "mem": "8G" }` (`VIXTAB_MERGE_MEM`) caps each test run with
+  `heavy.cap`'s mechanism: Linux the systemd scope, delegated cgroup or `prlimit` wrappers, which keep the run's process group;
+  Windows a job object with the memory limit. `merge.testTimeout` still stops the whole run (the job object is terminated
+  first on Windows).
+- **`VIXTAB_HEAVY_SLOT`: no second slot inside a slot.** `vixtab heavy` and a merge's test run tell their command which slot
+  they hold (`<slot> <pid> <lock folder>`). A `vixtab heavy` or a `ticket merge` started inside it, while that slot is still
+  held, takes no slot of its own (the cap still applies): with every slot held by runs waiting for one more, none would ever
+  start. Do not wrap `ticket merge` in `vixtab heavy`. `playground demo board` runs its merges without slots.
+- **Light worktrees: `vixtab doctor` finds what makes every worktree heavy, `vixtab worktree` lists and prunes them.**
+  doctor (also `--brief`) warns when bun's cache (`BUN_INSTALL_CACHE_DIR`, `[install.cache] dir` in the project's
+  `bunfig.toml` then `~/.bunfig.toml`, else `~/.bun/install/cache`) or pnpm's store (`pnpm store path`) is on another volume
+  than the worktrees: every worktree then gets a full copy of its packages (measured 606 MB instead of about 11 MB
+  hardlinked). The fix names a folder on the worktrees' volume (`[install.cache] dir = "E:/cache/bun"`, `pnpm config set
+  store-dir`). In a Rust project it warns when neither `CARGO_TARGET_DIR` nor `RUSTC_WRAPPER` is set (environment, cargo's
+  config, the config's `"env"`). Both only detect and explain; no setting is changed. A new line counts the ticket worktrees
+  and names the leftovers. **`vixtab worktree list [--json]`**: each `wt-*` folder with ticket, board status, merged or
+  not, uncommitted changes, size (each file once, by file id), the space removing it frees (files with no link outside it),
+  build folders (`node_modules`, `target`, `.next`, `dist`, `build`, `.turbo`, `coverage`), and a total.
+  **`vixtab worktree prune [--dry-run] [--build]`**: removes worktrees of tickets ✅ DONE, of unclaimed tickets whose every
+  commit is on main, and folders git does not know; never a ticket ⏳ DOING or ❓ ASK, nor uncommitted or unmerged work. A
+  worktree with locked files loses at least its build folders. `--build` also deletes the (git-ignored) build folders of the
+  worktrees that stay.
+- **Heavy slots are machine-wide.** `vixtab heavy` takes its slots (`heavy-<n>`) and the `heavy-gate` lock in one folder per
+  machine, `~/.vixtab/locks` (`VIXTAB_MACHINE_LOCKS` for tests), instead of each project's locks folder: the heavy runs of
+  every project on the machine share one elastic pool. A run starts only while fewer than its own project's `heavy.slots`
+  runs hold a slot on the machine and the RAM/CPU/commit gate admits it (unchanged). Before, each of 10 projects running at
+  once could start its own max(2, CPUs/4) heavy runs. Each slot's owner note names the project (`cap=<MB> in <repo>:
+  <command>`); `vixtab heavy --show` and a new `heavy` line in `vixtab status` (and `--json`) list who holds a slot,
+  from which project; `vixtab lock heavy-<n> --show` looks in the machine folder. `playground demo heavy` uses slots of its
+  own. **During an upgrade**, a session still running an older CLI takes its slots in the project's folder: the two pools do
+  not see each other, so for that short transition the machine can run more heavy steps than the slots allow.
+- **`ticket merge` tests outside the `merge-main` lock.** With a test command, the merge (and `ticket finish`) first fetches,
+  rebases on main and runs the tests without the lock (the `pre` phase), so tickets test in parallel and red tests never
+  queue. Under the lock it fetches again and pushes at once when main is still the commit the tests ran on and the branch has
+  not moved; otherwise it rebases on the new main and tests again under the lock (the `locked` phase), as before. The pushed
+  commit has always passed the tests on top of the exact main it lands on. `--no-pre` or `"merge": { "pre": false }` keeps
+  the single locked phase; without a test command nothing changes.
+- **The test command gets `VIXTAB_PHASE`, `VIXTAB_BASE`, `VIXTAB_TESTED` and `VIXTAB_CHANGED_FILES`**: the phase (`pre` or
+  `locked`), the main commit just rebased on, the commit that passed `pre` (set when the locked phase tests again), and a
+  file that lists the files the ticket changes against that base, one per line (deleted and renamed ones included; kept in the
+  worktree's git folder), so a project's gate can test less.
+- **Test timeout.** `merge.testTimeout` (default `30m`; `45m`, `2h`, `900s`, a number of seconds, `0` = none),
+  `VIXTAB_MERGE_TEST_TIMEOUT`, `--test-timeout <dur>` on `ticket merge` and `ticket finish`. A longer test run is stopped
+  with every process it started (Windows: `taskkill /T /F`; elsewhere its own process group, SIGTERM then SIGKILL after 5 s);
+  the merge prints `Tests timed out after <dur> (<phase>) — NOT pushed to <branch>.`, releases the lock and exits **124**. The
+  `failed` event has `reason: "timeout"`; `ticket finish --json` reports `tests-failed` with `"timed_out": true` (exit 3, the
+  branch pushed for a look, as for red tests).
+- **Merge timings.** Every merge ends with one line, e.g. `merge timings: tests-pre 12m04s, wait-lock 3m12s, tests-locked
+  skipped (main unchanged), push 4s, total 15m22s`, and the `merged` / `failed` events carry `timings: { pre, waitLock,
+  locked, push, total }` in seconds (`null` for a step that did not run).
+- **The `merge-main` lock is first come, first served.** `ticket merge`, `ticket done` on a legacy board, legacy-board edits
+  and `board migrate` take a place in line (the queue `session open` already uses) instead of polling: the lock goes to the
+  longest waiter, and the stderr line says the place (`2 of 7 in line`), again when it changes (at most once a minute). Only
+  the first in line checks the lock 10 times a second; the others check their place once a second. An older CLI that only
+  polls is still kept out by the lock itself. **`ticket done` on the private board no longer takes `merge-main`:** after it
+  has checked that the branch is on main, it writes ✅ DONE under the `board` lock only, so finished tickets (and the tickets
+  waiting for them) are no longer held up for hours behind running merges.
+- **`ticket merge` fails loudly on network errors and tries again first.** Fetch and push (also of `ticket finish
+  --push-branch` and of board edits on a legacy board) are tried again 3 times, after 1, 2 and 4 s, while the remote cannot be
+  reached (name resolution, a connection refused, reset or timed out, a 502/503/504); each retry is said on stderr. If it
+  still fails, the command prints the git command and git's message, releases the `merge-main` lock, pushes nothing and exits
+  **9**; the `failed` event has `reason: "network"`. A rebase that fails without a conflict is reported with git's message
+  (exit 1) instead of as a conflict. `ticket claim` warns when it cannot fetch main instead of starting silently from an old one.
+- **`ticket done` checks that the branch is on main.** It fetches main (exit 9 when it cannot) and refuses (exit 2) while the
+  ticket's branch has commits that are not on it, listing them; before, it compared changed files against whatever main was
+  last fetched. `done --force` marks the ticket done anyway, without a push, and keeps its branch.
+- **Headless orchestrator: `vixtab orchestrator run --headless`.** One long-lived orchestrator session without VS Code. The
+  first turn runs `claude -p` with the `vixtab-orchestrate` skill (new section "Headless orchestrator") and `--prompt` as the
+  goal, or `--prompt-file`; each event after that is one `claude -p --resume <session id>` turn with the event as the
+  prompt: a line on stdin, an event of `vixtab wait` for the board's open tickets (`--wait`), or a line of `vixtab events`
+  (`--events`). No event, no turn. Each turn prints one JSON line on stdout (`seq`, `event`, `answer`, `kind`, `source`,
+  `session_id`, `context_tokens`, `error`). When the context (from the session's transcript) reaches `--handover-at`
+  (default 120000), the session writes a hand-over note and a new session continues from it. No turn starts at the usage
+  limit; a closed resource gate delays a turn up to `--wait-gate`. SIGTERM, SIGINT and `vixtab orchestrator stop` stop it
+  cleanly, keeping the event of a stopped turn queued; the next run goes on with the same session (`--new` for a new one).
+  `vixtab orchestrator status` shows the session, turns and queue.
+- **Jobs offered to your machine, in VS Code.** The extension's watch now runs `vixtab remote watch --json --jobs`, and every
+  window reads `offers.json`. Each new offer brings one notification (title, repository) with **Open** (`vixtab remote
+  accept`: ticket, worktree on the job's branch, a labeled tab with the job's prompt in the input box, not sent), **Later**
+  and **Decline** (an optional reason, then `vixtab remote decline`, which tells the job source once); a marker file per offer
+  lets one window show it, once per machine, the focused window first. Offered jobs are listed at the top of the **Remote
+  jobs** group until accepted or declined (repository, branch, finish, prompt; Open, Decline and Open on the web on the row).
+  New commands **VixTab: Open a remote job offered to run here** and **VixTab: Decline a remote job offered to run here**;
+  `vixtab.remote.notify` covers these notifications too. The extension still never reads the token.
+- **`remote open` and `remote accept --no-gate`.** Both open the tab even when the resource gate is closed (CPU, RAM, the usage
+  limit); without it they stop with exit 6 (`NOT OPENED`). The extension asks *Open anyway* on that refusal, since the
+  developer asked for this one tab, as Start orchestrator does.
+- **Remote jobs in VS Code.** While a job source is connected, the extension keeps one `vixtab remote watch --json` running
+  per machine: the first window that finds none starts it with the new `--parent <pid>` (the watch stops once that window's
+  extension host is gone, closed or crashed), restarts it when it exits (5 s, doubling up to 5 min), and another window takes
+  over within 30 s when that window closes; the other windows read the jobs cache. The VixTab panel gets a **Remote jobs**
+  group: the jobs of the last 14 days with a state icon, result and branch; expanding one shows its summary, commits (short
+  SHA, title, files), pull request, tokens, duration, sessions and decisions (`remote show --json`). Each job has **Open
+  result** (`vixtab remote open`, asking for a clone to allow when none matches and for folder trust when Claude Code needs
+  it), **Open on the web** and **Show log** (an output channel `VixTab: <id>` fed by `remote log --follow` while the job runs).
+  A notification comes when a job is `done`, `failed` or `cancelled` (rejected too), or its result becomes `needs-answer`,
+  with *Open result* and *Open on the web*; a marker file per change lets one window show it, the focused one first. Setting
+  **`vixtab.remote.notify`** (on by default). The extension never reads the token: everything goes through the CLI.
+- **`remote open` and `remote accept` open the tab in a window of the clone**, whichever window or terminal runs them: the
+  clone's main window, else its ticket windows or a new one (Claude Code opens only sessions of a window's own folder, so the
+  caller's window of another project failed with exit 2). **`--trust`** answers Claude Code's folder trust prompt once, like
+  `session open --trust`.
+- **`vixtab remote open` resumes the job's own session in your tab.** When the job's work session has `transcript: true`,
+  `remote open` asks the job source for it (`POST`, then `GET jobs/<id>/sessions/<s>/transcript` every 5 s, at most 3 min;
+  gzip with `X-Content-SHA256`, see [docs/remote-protocol.md](docs/remote-protocol.md)), checks the SHA-256, imports it as a
+  session of the clone and opens the tab on it, with a pre-filled prompt that says the worktree path changed. Any step that
+  fails falls back to the `.vixtab-result.md` tab, with the reason in the output. **`vixtab session import <file.jsonl[.gz]>
+  --cwd <folder> --label <label> [--id <uuid>]`** does the import alone: a new session id, `sessionId` and `cwd` rewritten on
+  every line, new line uuids (references follow), the title set to the label, the conversation kept in its order (thinking
+  blocks included), the runner's metadata left out (title, account, API requests, file backups, costs, modes) and summaries
+  of other sessions dropped. The `sdk-cli` entry point of a `claude -p` session becomes `cli`: the Claude Code panel in VS
+  Code does not list programmatic sessions, so a tab could not open them. **`vixtab doctor`** imports a sample transcript and
+  resumes it with `claude --resume` in a pseudo-terminal (no prompt sent), once per Claude Code version. Checked with Claude
+  Code 2.1.332 (Windows): a transcript of another folder, session and account resumes, and a follow-up question is answered
+  from its history.
+- **Headless questions and resumes: `vixtab session resume <id> [--prompt T]`.** A headless session runs with
+  `VIXTAB_HEADLESS=1`, and the `vixtab-ticket` skill ends it right after `vixtab ticket ask`. `vixtab ticket answer <id> "…"`
+  then resumes it when the ticket's last session was a headless run that asked: `claude -p --resume <session id> --output-format
+  stream-json --verbose` with the answer as the prompt, through the same gate, and prints its `session=` line
+  (`resumed=answer`; `--no-resume` only records the answer). `session resume` does the same with any prompt, and
+  `ticket claim <id> --takeover` without `--as` resumes the run instead of waiting for a new session. A resume runs in the
+  folder its session ran in, on the model and limits of the run it continues. Each run of a name now has a number and its
+  own folder, `<home>/headless/<id>/<run>/` (the last 10 are kept); the `session=` line and `session list` show `run=<n>`.
+- **A headless run that stops at the usage limit resumes by itself, once.** VixTab sees the stop in the stream's result
+  line (or stderr), waits as `vixtab usage wait` does (state `waiting (usage limit)`, `vixtab events` gets `usage_wait`),
+  then resumes the run through the gate. A second stop is `failed usage`; `vixtab wait` reports it as
+  `exit <id> <code> failed usage`, and runs that VixTab stopped as `exit <id> <code> <how>` (`max-minutes`, `closed`,
+  `failed`, `lost`).
+- **Runner-side merge: `vixtab ticket finish <id> [--push-branch] [--json] -- <test command>`.** With
+  `"headless": { "merge": "runner" }` in `vixtab.config.json` (`VIXTAB_HEADLESS_MERGE`; default `session`), a headless
+  session only commits and writes its Answer. `ticket merge` and `ticket done` refuse to run in it (exit 2), its claim
+  says the runner merges, and the `vixtab-ticket` skill tells it to end there. The program that started the session runs
+  `ticket finish` after it exits: the steps of `ticket merge` (rebase on main, tests after the rebase, push), then those of
+  `ticket done`. `--push-branch` pushes the ticket's branch to the remote instead of main, then marks the ticket done. Red
+  tests push the ticket's branch anyway and leave main and the ticket as they are (exit 3); a rebase conflict leaves the
+  worktree mid-rebase for a session that resolves it (exit 4). `--json` prints `{ result: merged | pushed | tests-failed |
+  conflict, id, branch, commits: [{ sha, title, files, added, deleted }] }`, the SHAs as on main after a merge. A branch
+  tip on the remote is replaced only by a tip that has all of its changes. `vixtab events` gets `pushed` (`branch`,
+  `pushed_to`) and `failed` with `step: finish`. Tab sessions behave as before.
+- **`vixtab ticket usage <id> [--json]`: the tokens each session of a ticket used.** Input, output, cache creation, cache
+  read and turns, per session and in total. A headless run counts from the `result` line of its `stream.jsonl`; a tab from
+  its Claude Code transcript, sub-agent transcripts included (the tabs VixTab opened for the ticket and the ones running
+  with its label). Read only; counts, never any text. The JSON shape is in the README.
+- **Headless sessions: `vixtab session open <id> --headless`.** A machine without VS Code (a server, a WSL distro, a
+  container) runs a ticket the same way a tab does. VixTab starts `claude -p --output-format stream-json --verbose` in the
+  background, in the repository, with the line a tab gets, the ticket and `--prompt` as the prompt, and prints
+  `session=<uuid> name=<id> pid=<pid> label=<label> mode=headless model=<model> dir=<folder>`. `--model` (else the ticket's
+  Model line), `--max-turns` and `--permission-mode` are passed to `claude`; `--max-minutes N` stops the run after N minutes.
+  The gate is the tabs' one (RAM, swap, commit, CPU, `sessions.max`, usage limit, `--wait-gate`) plus `headless.max` in
+  `vixtab.config.json` (default 2, `VIXTAB_HEADLESS_MAX`; exit 6 when reached); a second run of a name that is alive exits
+  5. Each run keeps `pid`, `session_id` (from the stream's `system/init` line), `stream.jsonl`, `stderr.log` and `exit`
+  (code and reason) in `<home>/headless/<id>/<run>/`. `vixtab wait` reports `exit <id> <code>`, `vixtab events` gets
+  `session_started` (`mode: headless`) and `exit`, and `session list`, `session count` and `vixtab tabs` show the runs.
+  `vixtab session close <id>` stops a run by its recorded PID only (its process group on Linux, its job object on Windows)
+  and waits for it to exit. `headless.mem` caps each run's memory (on Windows through that job object). Tabs behave as
+  before.
+- **Jobs offered to run on your machine: `vixtab remote watch --jobs`, `remote accept`, `remote decline`.** A job source can
+  offer a job to run on the developer's own machine with their own Claude account (`GET jobs/next`, a long poll that
+  returns each offered job after the last one returned; see [docs/remote-protocol.md](docs/remote-protocol.md)).
+  `remote watch --jobs [--json]` lists each offered job once (`{"type":"job", …}` lines with `--json`) and keeps them in
+  `~/.cache/vixtab/remote/offers.json`; it starts nothing. `remote accept <id>` creates the ticket `<id>` in the matching
+  clone with the job's prompt as its request, claims it on the job's branch from `<remote>/<base>` and opens a tab labeled
+  `<prefix>-<id>` with the prompt pre-filled (not sent) and how to finish (`merge`, `pr` or `push-branch`). While the tab
+  lives, `remote watch` reports `busy` and `idle`, `merged` with the commits, `pushed`, `usage` (the token totals of the tab's
+  session and its sub-agents) and `closed`. `remote decline <id> [--reason "…"]` reports `declined` once. `remote status`
+  lists the offered jobs.
+- **`vixtab heavy` caps memory without a systemd user session too** (WSL, containers, system services), where it used to
+  run uncapped. Inside a cgroup v2 subtree delegated to vixtab's user (a systemd system service with `Delegate=yes`, a
+  container with a writable cgroupfs), each run gets a child cgroup with `memory.max` and moves itself into it before the
+  command starts; the service's own processes move into a leaf `vixtab-service` once, as cgroup v2 requires. Otherwise
+  `prlimit --as` limits the address space of each process at twice the cap, a weaker cap that `heavy` and `doctor` name
+  as such. As root without a user manager, the system manager's `systemd-run --scope` is used. `vixtab doctor` reports the
+  kind (`systemd user scope`, `cgroup v2`, `prlimit`, `none`): OK for a cap on the whole run, a warning for `prlimit` and
+  `none`. New settings: `heavy.cap` (`auto`, `systemd`, `cgroup`, `prlimit`, `none`; `VIXTAB_HEAVY_CAP`) forces or turns
+  off the mechanism, and `headless.mem` (`VIXTAB_HEADLESS_MEM`) caps headless runs the same way. Hosts with a systemd user
+  session behave as before.
+- **`vixtab remote`: follow jobs that a job source runs elsewhere, and open their results here.** A job source is a web app
+  that runs jobs for you on another machine; [docs/remote-protocol.md](docs/remote-protocol.md) is the protocol it implements
+  (`updates` long poll with a cursor, job detail, log pages, `opened`/`closed` events; bearer token, JSON). `remote connect
+  <url>` reads the token from stdin (not shown when typed), checks it with one call and stores it in `~/.vixtab/remote.json`,
+  readable by the current user only (mode 600; on Windows an ACL for that user only); no command prints or logs it.
+  `remote status [--json]`, `remote disconnect`. `remote repo add|list|remove` lists the local clones jobs may open; a job's
+  repository is matched to a clone by its git remote URL (https and ssh alike, with or without `.git`). `remote watch
+  [--json]` runs once per machine (a second one exits 5 with the first one's PID), stores its cursor after each answer so a
+  restart gets what it missed, backs off from 5 s to 5 min on errors, and keeps the jobs of the last 14 days in
+  `~/.cache/vixtab/remote/jobs.json` for other programs. `remote show <id> [--json]`, `remote log <id> [--follow]`.
+  `remote open <id> [--no-tab]` creates and claims the ticket `<id>` in the matching clone on the job's branch (from its last
+  commit when it was merged), writes `.vixtab-result.md` in the worktree (state, summary, commits, last 50 log lines; ignored
+  by git there) and opens a tab labeled `<prefix>-<id>` with a prompt pre-filled; the job source hears `opened`, and
+  `closed` when that tab closes. HTTPS only (http for localhost), no redirects followed.
+- **`vixtab events [--since <seq>] [--follow] [--json]`: machine-readable events.** Every change of a ticket or session
+  appends one JSON line to `<home>/events.jsonl`: `{ seq, at, type, id, … }` with the types `claimed`, `session_started`
+  (`session_id`, `model`, `mode`), `ask` and `answered` (the question's number), `merged` (`branch`, `commits` with their
+  SHAs on main), `pushed` (`branch`), `done`, `failed` (`step`, `reason`: `conflict`, `tests-failed` or `error`), `exit`
+  (`code`) and `released`. A program that reports progress to another system reads this instead of the board's markdown.
+  Appends from several processes hold a short lock, so `seq` grows by 1 with no gap or duplicate. The file rotates at
+  10 MB, keeping 1 older file (`events.1.jsonl`); `--since` and `--follow` read across both. An event that cannot be
+  written prints a warning; the command itself goes on.
+- **`vixtab doctor --headless` and `vixtab status --headless`** for a runner without VS Code (chosen automatically when
+  VS Code is not installed). They skip the extension, tab, trust and skills checks, which do not apply there, and check
+  instead: the `claude` CLI runs (`--version`), it is logged in (the usage reading works), the board and worktree folders
+  are writable, `git fetch` from the remote works, and the cap kind of `vixtab heavy`. Exit code 0 only when every check
+  passes, also with `--json`. `VIXTAB_CLAUDE_BIN` may be a wrapper that runs `claude` as another OS user (`sudo -u`,
+  `runuser -u`, `su - <user> -c`): doctor runs it and reports that user, and the CLI VixTab starts keeps the `VIXTAB_*`
+  variables the wrapper may need. Output with VS Code installed and without `--headless` is unchanged.
+- **Ticket ids and branches from another system.** `vixtab ticket new "<title>" --id JOB-12` keeps an id given by another
+  system (a capital letter, capitals or digits, `-`, a number) instead of the next `T-NNN`; an id already on the board, or
+  claimed on this machine, exits 5. Board rows, After lists, `ticket list`, `wait` and tab labels (`VE-JOB-12`) take such
+  ids; the own numbering ignores them. `vixtab ticket claim JOB-12 --branch job/abc-12 --from origin/dev` puts the worktree
+  on that branch: continued from the remote's branch of that name when there is one (earlier work goes on), else a new
+  branch from `--from` (a branch or commit; `<remote>/<b>` is fetched first) instead of `main`. The branch is recorded with
+  the claim, and `merge`, `done` and `release` use it. An outside id gets a stable port number from 1000 to 9999.
+- **`claim --takeover` continues a worktree that `release` kept** (one with unmerged work). It was refused, because the
+  release had removed the claim.
+
 ## 0.10.0 — 2026-11-22
 
 - **Opening a tab no longer takes minutes: no window is asked any more.** Measured on a machine with 20 registered VS Code

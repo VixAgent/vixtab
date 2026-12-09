@@ -138,10 +138,15 @@ export class Locks {
     return out;
   }
 
-  /** Wait until the lock is ours (waitMs = Infinity: forever; 0: one attempt). */
+  /**
+   * Wait until the lock is ours (waitMs = Infinity: forever; 0: one attempt). With `queue`, in arrival order among the
+   * callers that queue; a caller that only polls (tryTake, an older CLI) is still kept out by the lock directory itself.
+   * Without `onWait`, a line on stderr says the wait (and the place in line) after 3 s, again when the place changes (at most
+   * once a minute).
+   */
   async take(name: string, waitMs = Infinity, note = "", o: { queue?: boolean; onWait?: (s: WaitState) => void } = {}): Promise<() => void> {
     const start = Date.now();
-    let told = false;
+    let toldAt = 0, toldPlace = "";
     let ticket: { file: string; write: () => void; beat: () => void; remove: () => void } | null = null;
     if (o.queue) {
       const d = this.queueDir(name);
@@ -183,13 +188,20 @@ export class Locks {
         const owner = this.owner(name);
         const waited = Date.now() - start;
         if (waited >= waitMs) throw new Error(`lock ${name} busy for ${Math.round(waited / 1000)} s (owner: pid ${owner?.pid ?? "?"} ${owner?.note ?? ""}${this.status(name) ? `: ${this.status(name)}` : ""})`);
-        if (o.onWait) o.onWait({ position: Math.max(1, mine + 1), waiting: Math.max(1, line.length), owner, status: this.status(name), waitedMs: waited }); // may throw: the waiter gives up
-        else if (!told && waited > 3000) {
-          console.error(`  … waiting for lock ${name} (owner: pid ${owner?.pid ?? "?"} ${owner?.note ?? ""}, since ${owner?.at ?? "?"})`);
-          told = true;
+        const position = Math.max(1, mine + 1), waiting = Math.max(1, line.length);
+        if (o.onWait) o.onWait({ position, waiting, owner, status: this.status(name), waitedMs: waited }); // may throw: the waiter gives up
+        else if (waited > 3000) {
+          const place = ticket ? `${position} of ${waiting} in line, ` : "";
+          if (!toldAt || (place !== toldPlace && Date.now() - toldAt >= 60_000)) {
+            console.error(`  … waiting for lock ${name} (${place}owner: pid ${owner?.pid ?? "?"} ${owner?.note ?? ""}, since ${owner?.at ?? "?"})`);
+            toldAt = Date.now();
+            toldPlace = place;
+          }
         }
         ticket?.beat();
-        await sleep(ticket ? 100 : 250);
+        // The first in line looks often, to take the lock as soon as it is free; the others only watch their place (a long
+        // line of waiters reading every ticket ten times a second would cost real CPU).
+        await sleep(ticket ? (position <= 1 ? 100 : 1000) : 250);
       }
     } finally {
       if (ticket) {

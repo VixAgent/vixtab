@@ -155,15 +155,23 @@ export type Tab = {
   vixtab: boolean; model: string | null; ticket: Ticket | null;
 };
 export type Window = { pid: number; project: string; folders: string[]; kind: "main" | "tickets"; version: string; load: Load | null; tabs: Tab[] };
+/** A headless run (session open --headless) of the project `tabs` runs in: the ones alive, then the last ones that ended. */
+export type HeadlessRow = {
+  label: string; name: string; pid: number | null; sessionId: string; model: string | null; startedAt: number; cwd: string;
+  alive: boolean; state: string; endedAt: number | null; ticket: Ticket | null;
+};
 export type Overview = {
   at: number;
   summary: {
     text: string; tabs: number; busy: number; idle: number; asking: number; windows: number;
+    /** Headless runs alive. */
+    headless: number;
     /** Claude tabs whose window does not run the VixTab extension: counted here, not listed. */
     unlisted: number;
     gate: Gate | null; busiestRenderer: Busiest | null; loadMeasured: boolean;
   };
   windows: Window[];
+  headless: HeadlessRow[];
   closed: ClosedTab[];
 };
 
@@ -222,6 +230,7 @@ const collator = new Intl.Collator("en", { numeric: true, sensitivity: "base" })
 export function buildOverview(o: {
   now: number; sessions: Session[]; windows: WindowFile[]; windowOf: (pid: number) => number; events: TabEvent[];
   project: (cwd: string) => Project; gate: Gate | null; loads: Map<number, Load> | null; busiest?: Busiest | null;
+  headless?: HeadlessRow[];
 }): Overview {
   const opens = latestOpens(o.events);
   const ws: Window[] = o.windows.map((w) => ({
@@ -250,13 +259,18 @@ export function buildOverview(o: {
   ws.sort((a, b) => collator.compare(a.project, b.project) || (a.kind === b.kind ? a.pid - b.pid : a.kind === "main" ? -1 : 1));
   const all = ws.flatMap((w) => w.tabs);
   const n = (st: string) => all.filter((t) => t.state === st).length;
-  const summary = { tabs: all.length, busy: n("busy"), idle: n("idle"), asking: n("asking"), windows: ws.length, unlisted, gate: o.gate, busiestRenderer: o.busiest ?? null, loadMeasured: !!o.loads };
+  const headless = o.headless ?? [];
+  const summary = {
+    tabs: all.length, busy: n("busy"), idle: n("idle"), asking: n("asking"), windows: ws.length, headless: headless.filter((h) => h.alive).length, unlisted, gate: o.gate,
+    busiestRenderer: o.busiest ?? null, loadMeasured: !!o.loads,
+  };
   const live = new Set(o.sessions.map((s) => s.sessionId));
-  return { at: o.now, summary: { text: summaryText(summary), ...summary }, windows: ws, closed: closedTabs(o.events, live) };
+  return { at: o.now, summary: { text: summaryText(summary), ...summary }, windows: ws, headless, closed: closedTabs(o.events, live) };
 }
 
-export function summaryText(s: { tabs: number; busy: number; idle: number; asking: number; windows: number; gate: Gate | null; busiestRenderer: Busiest | null }): string {
+export function summaryText(s: { tabs: number; busy: number; idle: number; asking: number; windows: number; headless?: number; gate: Gate | null; busiestRenderer: Busiest | null }): string {
   const parts = [`${s.tabs} tab${s.tabs === 1 ? "" : "s"}`, `${s.busy} busy`, `${s.idle} idle`, `${s.asking} asking`, `${s.windows} window${s.windows === 1 ? "" : "s"}`];
+  if (s.headless) parts.push(`${s.headless} headless`);
   if (s.gate) parts.push(`RAM ${fmtMB(s.gate.freeMB)}B free`, `CPU ${s.gate.cpuPct} %`);
   if (s.busiestRenderer) parts.push(`busiest renderer ${s.busiestRenderer.pct} %${s.busiestRenderer.pct >= 90 ? " ⚠" : ""}`);
   return parts.join(" · ");
@@ -296,7 +310,7 @@ export function fmtDuration(ms: number): string {
   if (h < 24) return `${h}h ${String(m % 60).padStart(2, "0")}m`;
   return `${Math.floor(h / 24)}d ${h % 24}h`;
 }
-const clock = (t: number) => {
+export const clock = (t: number) => {
   const d = new Date(t), p = (x: number) => String(x).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 };
@@ -317,6 +331,14 @@ export function formatOverview(o: Overview): string {
       const state = `${t.state}${t.since ? " " + fmtDuration(o.at - t.since) : ""}`;
       const tk = t.ticket ? shortStatus(t.ticket.status) + (t.ticket.status.startsWith("✅") ? " (waiting to be closed)" : "") : "";
       out.push(`  ${t.label.padEnd(26)} ${state.padEnd(14)} ${tk.padEnd(34)} ${t.model ?? ""}`.trimEnd());
+    }
+  }
+  if (o.headless.length) {
+    out.push("", `Headless runs of this project (${o.headless.filter((h) => h.alive).length} running):`);
+    for (const h of o.headless) {
+      const state = `${h.state}${h.alive ? " " + fmtDuration(o.at - h.startedAt) : h.endedAt ? ` ${clock(h.endedAt)}` : ""}`;
+      const tk = h.ticket ? shortStatus(h.ticket.status) : "";
+      out.push(`  ${h.label.padEnd(26)} ${state.padEnd(26)} ${`pid ${h.pid ?? "-"}`.padEnd(12)} started ${clock(h.startedAt)}  ${tk.padEnd(12)} ${h.model ?? ""}`.trimEnd());
     }
   }
   out.push("", `Finished and closed (${o.closed.length}${o.closed.length >= CLOSED_MAX ? `, last ${CLOSED_MAX}` : ""})${o.closed.length ? ":" : ""}`);
