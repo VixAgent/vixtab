@@ -162,7 +162,7 @@ describe("ticket commands", () => {
     expect(ev[2].session).toBe("S1");
     expect(json("--since", "1").map((e) => e.seq)).toEqual([2, 3]);
     const human = vt(P, "events", "--since", "1").out.trim().split("\n");
-    expect(human[0]).toMatch(new RegExp(`^2 \\S+ merged T-001 branch=vixtab/T-001 commits=${head.slice(0, 10)} pushed_to=origin/main timings=pre:\\d+,waitLock:\\d+,push:\\d+,total:\\d+$`));
+    expect(human[0]).toMatch(new RegExp(`^2 \\S+ merged T-001 branch=vixtab/T-001 commits=${head.slice(0, 10)} pushed_to=origin/main timings=pre:\\d+,waitLock:\\d+,push:\\d+,total:\\d+ queue=place:1/1$`));
   }, 120_000);
 
   test("ask, answer, red tests (failed) and release", () => {

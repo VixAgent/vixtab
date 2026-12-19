@@ -18,6 +18,7 @@ import { type Config, isId, labelName, loadConfig, sessionLabel } from "../core/
 import { emitEvent } from "../core/events.ts";
 import { type Owner, type WaitState, gone } from "../core/locks.ts";
 import { locksOf } from "../core/mainline.ts";
+import { mergeQueueLines } from "../core/mergequeue.ts";
 import { alive } from "../core/proc.ts";
 import { measure } from "../core/resources.ts";
 import { type TabEvent, clock, fmtDuration, latestOpens, logTab, openTabByLabel, readTabLog, ticketStatus } from "../core/tabs.ts";
@@ -121,7 +122,10 @@ export const HELP = `vixtab session — fresh, labeled Claude Code tabs in VS Co
                                    tabs in ~/.cache/vixtab/window-tabs, and a window with an older extension is counted
                                    from its Claude processes
   session queue                    this project's openers: who checks the gate now (and what it waits for), who is in line,
-                                   the tabs being opened and their step, how long recent opens took, windows not answering
+                                   the tabs being opened and their step, how long recent opens took, windows not answering;
+                                   then the merge line: who holds merge-main (and for how long, what it expects), each merge
+                                   waiting in order with its expected locked run, time in line and expected wait, and the
+                                   recent locked runs' median
   session list                     live Claude sessions of this repo (pid, name, session id, cwd), then its headless runs
                                    (pid, label, session id, state, model, start, cwd: the running ones, the last 10 ended)
   (every Claude tab of this machine by window, and the closed ones: vixtab tabs)
@@ -847,6 +851,7 @@ function queueReport(c: Config): string[] {
   const ws = windows(), cs = census(ws, now);
   const mute = ws.filter((w) => cs.get(w.pid)?.answers === false);
   if (mute.length) out.push(`windows not answering (no new tab goes there): ${mute.map((w) => `${w.pid} (${w.folders.map(native).join(", ")})`).join(" · ")}`);
+  out.push(...mergeQueueLines(c, now));
   return out;
 }
 

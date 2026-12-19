@@ -8,7 +8,7 @@ import { boardDir, isLegacy, legacyNotice, readBoardFile, syncBoard } from "../c
 import { EXTENSION_ID, LEGACY_EXTENSION_ID, callerWindow, windows } from "../core/bridge.ts";
 import { type Config, findRepo, loadConfig, mainRef } from "../core/config.ts";
 import { checkLine, headlessChecks, isHeadless } from "../core/headless.ts";
-import { heavySlotLines, heavySlots, machineLocksDir } from "../core/heavy.ts";
+import { heavySlotLines, heavySlots, lockedSlots, machineLocksDir } from "../core/heavy.ts";
 import { currentScope, globalSkillsDir, projectSkillsDir, savedScope, skillsStatus, type SkillState } from "../core/skills.ts";
 import { escapeRe, native } from "../core/util.ts";
 import { platform } from "../platform/index.ts";
@@ -173,6 +173,8 @@ async function headlessStatus(a: ReturnType<typeof parseArgs>, repo: string | nu
 const heavyJson = () => ({
   dir: native(machineLocksDir()),
   slots: heavySlots().map((h) => ({ name: h.name, project: h.project || null, pid: h.owner.pid, since: h.owner.at, capMB: h.capMB, command: h.command })),
+  /** Reserved slots of merges that hold their project's merge lock (outside the shared ones). */
+  locked: lockedSlots().map((h) => ({ name: h.name, project: h.project || null, pid: h.owner.pid, since: h.owner.at, capMB: h.capMB, command: h.command })),
 });
 const heavyLine = () => {
   const [head, ...rest] = heavySlotLines();

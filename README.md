@@ -253,8 +253,8 @@ is your decision, and VixTab never does it.
   that branch, continued from the remote's branch of that name when there is one, else started from `--from` (a branch or
   commit; default `main`). The branch is recorded with the claim, and `merge`, `done` and `release` use it; `merge` still
   rebases on `main` and pushes there. The board's own numbering (`T-NNN`) goes on as before.
-- **Every write to `main` goes through one lock**, `merge-main`: fetch, (rebase, tests,) push. It is granted first come, first
-  served: each waiter takes a place in line and prints it on stderr, so a merge that waits is never overtaken by later ones.
+- **Every write to `main` goes through one lock**, `merge-main`: fetch, (rebase, tests,) push. Each waiter takes a place in
+  line (merges: shortest first, with aging, see below; board edits and other callers: first come, first served).
   `ticket done` on the private board does not wait in that line: it checks that the branch is on `main` (fetched), then writes
   ✅ DONE under the `board` lock only, so the board never says done before the code is on `main`.
 - **Board edits take their own lock**, `board`, and each one commits only the files it changed, so tickets claimed or
@@ -270,6 +270,29 @@ is your decision, and VixTab never does it.
   passed `pre`; set when the locked phase tests again) and `VIXTAB_CHANGED_FILES` (a file listing the ticket's changed files
   against `VIXTAB_BASE`, one per line, deleted and renamed ones included; it lives in the worktree's git folder), so a
   project's gate can skip what the ticket did not touch.
+- **Short merges do not wait behind long ones; no merge waits forever.** The line for `merge-main` is ordered by the locked
+  run each merge expects: as long as its `pre` phase took, or what its test command declared during the `pre` run by writing
+  a duration (`15`, `15s`, `2m`) into the file named by `VIXTAB_LOCKED_ESTIMATE` (a docs-only change whose locked re-run
+  takes seconds can say so even when its full `pre` run is long); without a `pre` phase, the recent median; without a test
+  command, 10 s. While `main` is still the commit a merge's tests passed on, it only has to push: it expects no test run, and
+  of such merges the one whose re-test that saves is the longest goes first (only one of them gets that turn: its push moves
+  `main`). Every waiter ranks the line as of the current `main`, so a push reorders it at once. Shortest first, except that
+  a merge that has waited longer than `merge.aging` (default `2`) × the median of the recent locked runs (at least 1 minute;
+  5 minutes assumed until runs are recorded) is never passed again. A waiting merge
+  prints `== Waiting for the merge lock "merge-main": 3 of 5 in line, expected wait ~4m10s; this merge expects 15s; holder:
+  merge wt-T-012 for 2m, expects 5m00s — tests under the lock (…)`, again when its place changes, and once it has the lock,
+  each later merge that passed it and why. `vixtab session queue` shows the holder and the whole line in order, with each
+  merge's expected run, time in line and expected wait. `"merge": { "shortFirst": false }` keeps arrival order.
+- **A conflict shows up while waiting, not at the head of the line.** While a merge waits, each time `main` moves (pushes
+  from this repository update its remote-tracking ref; a fetch every 60 s sees the others, not while it is next) and right
+  before it takes the lock, `git merge-tree --write-tree` checks its branch against the new `main`. On a conflict it leaves
+  the line at once without taking the lock (`== main moved to … and this branch now conflicts with it (a.txt): leaving the
+  merge line without taking the lock`), rebases, and stops as before: exit 4, the worktree mid-rebase, a `failed` event with
+  reason `conflict` and the conflicting `files`. Run `merge` again within 30 minutes of resolving it and it keeps the place it
+  had: it never used the lock. `"merge": { "watchConflicts": false }` turns the watch off (git 2.38 or later needed). The
+  `merged` and `failed` events carry `queue`: the place and line length at entry (`position`, `waiting`), the expected run
+  (`expectSec`), the aging limit (`agingSec`), `order`, `keptPlace`, the merges that passed it with the reason (`overtaken`),
+  and `left: "conflict"` when it left early.
 - **A hung test cannot hold the queue.** Each test run is stopped after `merge.testTimeout` (default `30m`; `45m`, `2h`,
   `900s`, a number of seconds, `0` = none; `VIXTAB_MERGE_TEST_TIMEOUT`, `--test-timeout <dur>`), with every process it
   started (`taskkill /T /F` on Windows, its own process group elsewhere: SIGTERM, then SIGKILL after 5 s). The merge prints
@@ -280,9 +303,12 @@ is your decision, and VixTab never does it.
 - **A burst of merges does not drown the machine.** Each test run of a merge (both phases, and `ticket finish`) first waits
   for a [heavy slot](#resource-gates) of the machine, shared with `vixtab heavy` and every other project, and holds it until
   the run ends, green, red or timed out. Waiting prints one line with the reason (slots busy, RAM, CPU); the time goes into
-  `wait-slot` and the events' `waitSlot`. The `pre` phase waits without any lock; the `locked` phase waits holding
-  `merge-main`, and says so. The tests run at low CPU priority and are not memory-capped (a gate that passed before must not
-  start failing): `"merge": { "mem": "8G" }` caps them with `heavy.cap`'s mechanism, and the timeout still stops the whole
+  `wait-slot` and the events' `waitSlot`. The `pre` phase waits without any lock. The `locked` phase is the project's
+  critical path: it never waits for a slot while it holds `merge-main`, but takes a reserved one at once (`heavy-locked-<n>`,
+  outside the shared slots; `"merge": { "lockedSlot": false }`: it waits for a shared slot holding the lock, and says so),
+  and its tests run at normal CPU priority (`"merge": { "lockedPriority": "low" }` keeps them low). The `pre` phase runs
+  at low CPU priority. The tests are not memory-capped (a gate that passed before must not start failing):
+  `"merge": { "mem": "8G" }` caps them with `heavy.cap`'s mechanism, and the timeout still stops the whole
   run. `--no-heavy`, `"merge": { "heavy": false }` or `VIXTAB_MERGE_HEAVY=0` start at once. Do not wrap `ticket merge` in
   `vixtab heavy`; a `vixtab heavy` or a merge started inside a run that holds a slot (`VIXTAB_HEAVY_SLOT` names it) takes no
   second one.
@@ -347,8 +373,10 @@ replaces it with a fixed amount), maximum swap = total/4 (4–16 GB), commit and
 machine share one pool (locks in `~/.vixtab/locks`). A run starts only while fewer than its project's `heavy.slots` runs
 (default max(2, logical CPUs / 4)) hold a slot on the machine, and only if free RAM minus the caps of runs that started in the
 last 90 s leaves its own cap + 4 GB; each run is capped at 6 GB unless `--mem` says otherwise. The test runs of `ticket
-merge` take the same slots (admitted at `merge.mem`, else `heavy.mem`; capped only with `merge.mem`). `vixtab heavy --show`
-(and `vixtab status`) lists the runs that hold a slot and their projects. `vixtab session count` shows the gate; `vixtab watch
+merge` take the same slots (admitted at `merge.mem`, else `heavy.mem`; capped only with `merge.mem`), except the tests of a
+merge that holds its project's `merge-main` lock: they take a reserved slot (`heavy-locked-<n>`) at once, outside the shared
+ones. `vixtab heavy --show` (and `vixtab status`) lists the runs that hold a slot and their projects. `vixtab session
+count` shows the gate; `vixtab watch
 ram` alerts the orchestrator before the machine swaps.
 
 ## Usage guard
@@ -635,7 +663,7 @@ wins, for a team that commits one on purpose; only that one can set `"home"`, ot
   "sessions": { "max": 0, "maxRam": 0.92, "maxSwapMB": 8192, "maxCpu": 0.85, "reserveMB": 1024 },
   "heavy": { "slots": 4, "mem": "6G", "headroomMB": 4096, "cap": "auto" },
   "headless": { "max": 2, "mem": "8G", "merge": "session" },
-  "merge": { "pre": true, "testTimeout": "30m", "heavy": true }
+  "merge": { "pre": true, "testTimeout": "30m", "heavy": true, "shortFirst": true, "aging": 2 }
 }
 ```
 
@@ -643,7 +671,11 @@ wins, for a team that commits one on purpose; only that one can set `"home"`, ot
 and again under it only when `main` or the branch moved meanwhile; `false` keeps the single locked phase. `merge.testTimeout`
 (default `30m`, `0` = none) stops a test run that takes longer, with everything it started (exit 124). `merge.heavy`
 (default `true`) makes each test run wait for a heavy slot of the machine; `merge.mem` (unset: no cap) caps each test run
-like `vixtab heavy --mem`. See [Parallel without conflicts](#parallel-without-conflicts).
+like `vixtab heavy --mem`. The line for `merge-main`: `merge.shortFirst` (default `true`; `false`: arrival order),
+`merge.aging` (default `2`: a merge that has waited longer than 2 × the recent median locked run is no longer passed),
+`merge.watchConflicts` (default `true`: leave the line on a conflict with a `main` that moved). The locked phase:
+`merge.lockedSlot` (default `true`: a reserved heavy slot, taken at once) and `merge.lockedPriority` (`normal`, the default,
+or `low`). See [Parallel without conflicts](#parallel-without-conflicts).
 
 `heavy.cap` chooses how a heavy run is memory-capped on Linux. `auto` (the default) takes the first that works: a systemd
 user scope (`MemoryMax`; as root, the system manager's scope), else a child cgroup with `memory.max` when vixtab runs in a

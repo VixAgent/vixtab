@@ -1,15 +1,17 @@
 // ticket merge runs each test phase in a heavy slot of the machine (merge.heavy): it waits while the pool is full, releases the
-// slot after green, red and timed-out runs, --no-heavy starts at once, the locked phase waits holding merge-main, a run inside
-// another run's slot (VIXTAB_HEAVY_SLOT) takes no second one, and merge.mem caps the run without breaking the timeout.
+// slot after green, red and timed-out runs, --no-heavy starts at once, the locked phase takes a reserved slot at once and runs
+// at normal priority (merge.lockedSlot: false: it waits holding merge-main), a run inside another run's slot
+// (VIXTAB_HEAVY_SLOT, a reserved one too) takes no second one, and merge.mem caps the run without breaking the timeout.
 // Through the CLI, in throwaway repositories, with a pool of their own (VIXTAB_MACHINE_LOCKS) of 1 slot.
 import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { getPriority, tmpdir } from "node:os";
 import { join } from "node:path";
 import { ANSWER_PLACEHOLDER } from "../src/core/board.ts";
 import { readEvents } from "../src/core/events.ts";
-import { heavySlots } from "../src/core/heavy.ts";
+import { heavySlots, inheritedSlot, lockedSlots } from "../src/core/heavy.ts";
 import { Locks } from "../src/core/locks.ts";
+import { IS_WIN } from "../src/core/util.ts";
 import { platform } from "../src/platform/index.ts";
 
 const root = mkdtempSync(join(tmpdir(), "vixtab-mergeheavy-"));
@@ -51,15 +53,19 @@ const git = (cwd: string, ...a: string[]) => {
   return r.out;
 };
 const vt = (cwd: string, ...a: string[]) => sh([process.execPath, cli, ...a], cwd);
-/** The CLI in the background. */
+/** The CLI in the background; out(): its stdout so far. */
 function vtLater(cwd: string, args: string[], more: Record<string, string> = {}) {
   const p = Bun.spawn([process.execPath, cli, ...args], { cwd, env: { ...env, ...more }, stdout: "pipe", stderr: "pipe" });
-  let exited = false;
-  const result: Promise<Out> = Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]).then(([out, err, code]) => {
+  let exited = false, out = "";
+  const dec = new TextDecoder();
+  const read = (async () => {
+    for await (const chunk of p.stdout) out += dec.decode(chunk, { stream: true });
+  })();
+  const result: Promise<Out> = Promise.all([read, new Response(p.stderr).text(), p.exited]).then(([, err, code]) => {
     exited = true;
     return { code, out, err };
   });
-  return { result, exited: () => exited, kill: () => p.kill() };
+  return { result, exited: () => exited, kill: () => p.kill(), out: () => out };
 }
 async function until(ok: () => boolean, ms: number): Promise<boolean> {
   for (const end = Date.now() + ms; Date.now() < end; await Bun.sleep(50)) if (ok()) return true;
@@ -74,7 +80,8 @@ const alive = (pid: number) => {
   }
 };
 
-// The test command: records its phase, VIXTAB_*, its CPU priority and the owner of heavy-1 to <log>, then acts by mode.
+// The test command: records its phase, VIXTAB_*, its CPU priority and the owner of its slot (VIXTAB_HEAVY_SLOT, else
+// heavy-1) to <log>, then acts by mode.
 const gate = join(root, "gate.ts");
 writeFileSync(
   gate,
@@ -82,7 +89,7 @@ writeFileSync(
 import { getPriority } from "node:os";
 import { join } from "node:path";
 const [log, mode, ...args] = process.argv.slice(2);
-const e = process.env, owner = join(e.VIXTAB_MACHINE_LOCKS ?? "", "heavy-1.lock", "owner.json");
+const e = process.env, owner = join(e.VIXTAB_MACHINE_LOCKS ?? "", (e.VIXTAB_HEAVY_SLOT ?? "heavy-1").split(" ")[0] + ".lock", "owner.json");
 appendFileSync(log, JSON.stringify({
   mode, phase: e.VIXTAB_PHASE ?? null, base: e.VIXTAB_BASE ?? null, changed: e.VIXTAB_CHANGED_FILES ? readFileSync(e.VIXTAB_CHANGED_FILES, "utf8") : null,
   slotEnv: e.VIXTAB_HEAVY_SLOT ?? null, slotNote: existsSync(owner) ? JSON.parse(readFileSync(owner, "utf8")).note : null, priority: getPriority(),
@@ -240,14 +247,38 @@ describe("ticket merge: test runs in a heavy slot of the machine", () => {
     expect(vt(p.P, "ticket", "done", "T-004").code).toBe(0);
   }, 120_000);
 
-  test("(e) --no-pre: the locked phase waits for the slot holding merge-main, and says so", async () => {
+  test("(e) the locked phase takes a reserved slot at once while every shared slot is busy, at normal priority (the pre phase stays low)", async () => {
     worked(p, "T-005");
     const log = join(p.dir, "e.log");
+    const hold = holdSlot();
+    try {
+      const r = vt(p.P, "ticket", "merge", "T-005", "--no-pre", ...gateCmd(log, "ok"));
+      expect(r.code).toBe(0);
+      expect(r.out).not.toContain("Waiting for a heavy slot");
+      expect(r.out).toContain("reserved slot heavy-locked-1 (the merge lock's holder does not wait for the shared slots)");
+      expect(r.out).toMatch(/merge timings: wait-lock \d+s, tests-locked \d+s, push \d+s, total/);
+      const [run] = runsIn(log);
+      expect(run.phase).toBe("locked");
+      expect(run.slotEnv).toMatch(/^heavy-locked-1 \d+ /);
+      expect(run.slotNote).toMatch(/^cap=16 in .+: merge tests \(locked, holding merge-main\) in wt-T-005: /);
+      // Windows: NORMAL set on the started process; Linux: no nice, so the priority of the process that started the merge.
+      expect(run.priority).toBe(IS_WIN ? 0 : getPriority());
+      expect([slotsHeld(), lockedSlots().length]).toEqual([["heavy-1"], 0]); // the reserved slot released, the shared one still the holder's
+    } finally {
+      hold();
+    }
+    expect(vt(p.P, "ticket", "done", "T-005").code).toBe(0);
+  }, 90_000);
+
+  test("(e) merge.lockedPriority: low keeps the locked run low; merge.lockedSlot: false waits for a shared slot holding merge-main, and says so", async () => {
+    worked(p, "T-006");
+    const log = join(p.dir, "e2.log");
+    p.config({ lockedPriority: "low", lockedSlot: false });
     let hold: (() => void) | null = holdSlot();
     try {
-      const m = vtLater(p.P, ["ticket", "merge", "T-005", "--no-pre", ...gateCmd(log, "ok")]);
-      expect(await until(() => !!p.L.owner("merge-main") || m.exited(), 30_000)).toBe(true);
-      await Bun.sleep(1000);
+      const m = vtLater(p.P, ["ticket", "merge", "T-006", "--no-pre", ...gateCmd(log, "ok")]);
+      // It waits for the slot holding the lock (under load the fetch and rebase before it take a while).
+      expect(await until(() => m.out().includes("== Waiting for a heavy slot") || m.exited(), 30_000)).toBe(true);
       expect([m.exited(), runsIn(log).length]).toEqual([false, 0]);
       expect(p.L.owner("merge-main")?.note).toContain("merge ");
       hold();
@@ -256,27 +287,46 @@ describe("ticket merge: test runs in a heavy slot of the machine", () => {
       expect(r.code).toBe(0);
       expect(r.out).toContain('== Waiting for a heavy slot of this machine, holding the merge lock "merge-main" (later merges of this project wait behind it): all 1 slot(s)');
       expect(r.out).toMatch(/merge timings: wait-slot \d+s, wait-lock \d+s, tests-locked \d+s, push/);
-      expect(runsIn(log).map((x) => x.phase)).toEqual(["locked"]);
+      const [run] = runsIn(log);
+      expect([run.phase, run.slotEnv?.split(" ")[0]]).toEqual(["locked", "heavy-1"]);
+      expect(run.priority).toBeGreaterThanOrEqual(10);
     } finally {
       hold?.();
+      p.config();
     }
-    expect(vt(p.P, "ticket", "done", "T-005").code).toBe(0);
+    expect(vt(p.P, "ticket", "done", "T-006").code).toBe(0);
   }, 90_000);
 
+  test("a reserved slot counts as held: a vixtab heavy inside the locked run takes no second slot; heavy --show lists it", () => {
+    const L = new Locks(machine);
+    const release = L.tryTake("heavy-locked-2", "cap=512 in a project: merge tests (locked, holding merge-main) in wt-T-9: x")!;
+    try {
+      expect(inheritedSlot({ VIXTAB_HEAVY_SLOT: `heavy-locked-2 ${process.pid} ${machine}` })).toBe("heavy-locked-2");
+      expect(inheritedSlot({ VIXTAB_HEAVY_SLOT: `heavy-locked-3 ${process.pid} ${machine}` })).toBeNull();
+      expect(lockedSlots().map((h) => [h.name, h.capMB])).toEqual([["heavy-locked-2", 512]]);
+      expect(slotsHeld()).toEqual([]); // not one of the shared slots
+      const show = vt(p.P, "heavy", "--show");
+      expect(show.out).toContain("(+ 1 reserved for merge-lock holders)");
+      expect(show.out).toMatch(/heavy-locked-2: a project · pid \d+ /);
+    } finally {
+      release();
+    }
+  });
+
   test("inside a run that holds a slot (VIXTAB_HEAVY_SLOT): merge takes no second one; a stale marker counts for nothing", async () => {
-    worked(p, "T-006");
+    worked(p, "T-007");
     const log = join(p.dir, "f.log");
     const hold = holdSlot();
     try {
       const dead = Bun.spawn([process.execPath, "-e", ""]);
       await dead.exited;
-      const stale = vtLater(p.P, ["ticket", "merge", "T-006", ...gateCmd(log, "ok")], { VIXTAB_HEAVY_SLOT: `heavy-1 ${dead.pid} ${machine}` });
+      const stale = vtLater(p.P, ["ticket", "merge", "T-007", ...gateCmd(log, "ok")], { VIXTAB_HEAVY_SLOT: `heavy-1 ${dead.pid} ${machine}` });
       await Bun.sleep(1500);
       expect([stale.exited(), runsIn(log).length]).toEqual([false, 0]);
       stale.kill();
       await stale.result;
       const marker = `heavy-1 ${process.pid} ${machine}`;
-      const r = sh([process.execPath, cli, "ticket", "merge", "T-006", ...gateCmd(log, "ok")], p.P, { VIXTAB_HEAVY_SLOT: marker });
+      const r = sh([process.execPath, cli, "ticket", "merge", "T-007", ...gateCmd(log, "ok")], p.P, { VIXTAB_HEAVY_SLOT: marker });
       expect(r.code).toBe(0);
       expect(r.out).toContain("inside heavy slot heavy-1, held by the run that started this merge: no second slot");
       expect(r.out).not.toMatch(/wait-slot/);
@@ -285,7 +335,7 @@ describe("ticket merge: test runs in a heavy slot of the machine", () => {
     } finally {
       hold();
     }
-    expect(vt(p.P, "ticket", "done", "T-006").code).toBe(0);
+    expect(vt(p.P, "ticket", "done", "T-007").code).toBe(0);
   }, 90_000);
 
   test("vixtab heavy names its slot for the command; inside it, another vixtab heavy takes no second slot", () => {

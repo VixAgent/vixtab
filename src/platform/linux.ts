@@ -19,17 +19,17 @@ function capPlan(mode: CapMode = "auto"): CapPlan {
 }
 
 /** The command line of one capped run, and its cgroup to remove afterwards. A cgroup that cannot be set up falls back to prlimit. */
-function cappedRun(cmd: string[], capMB: number, mode: CapMode = "auto"): { argv: string[]; cgroup?: string } {
+function cappedRun(cmd: string[], capMB: number, mode: CapMode = "auto", low = true): { argv: string[]; cgroup?: string } {
   const p = capPlan(mode);
-  if (p.kind !== "cgroup") return { argv: cappedArgv(p, cmd, capMB) };
+  if (p.kind !== "cgroup") return { argv: cappedArgv(p, cmd, capMB, undefined, low) };
   try {
     const cgroup = prepareCgroup(p, capMB, `${process.pid}-${Date.now().toString(36)}`);
     if (p.split) plans.set(mode, { ...p, split: false }); // done once
-    return { argv: cappedArgv(p, cmd, capMB, cgroup), cgroup };
+    return { argv: cappedArgv(p, cmd, capMB, cgroup, low), cgroup };
   } catch (e) {
     const next: CapPlan = mode === "auto" ? planCap(host!, "prlimit") : { kind: "none", why: "the cgroup could not be set up" };
     console.error(`  vixtab: cannot set up the cgroup cap (${(e as Error).message.split("\n")[0]}); using ${describeCap(next)}`);
-    return { argv: cappedArgv(next, cmd, capMB) };
+    return { argv: cappedArgv(next, cmd, capMB, undefined, low) };
   }
 }
 
@@ -141,7 +141,7 @@ export const linux: Platform = {
   },
 
   // A background run (headless) outlives this process: its empty cgroup is removed by a later run's sweep.
-  cappedArgv: (cmd, capMB, mode) => cappedRun(cmd, capMB, mode).argv,
+  cappedArgv: (cmd, capMB, mode, low) => cappedRun(cmd, capMB, mode, low).argv,
   contain: () => true, // spawned detached: setsid() made it the leader of its own process group
 
   stopGroup(pid, _name, force) {

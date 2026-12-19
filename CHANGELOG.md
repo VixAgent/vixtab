@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.12.1 — 2026-12-18
+
+- **The merge line no longer stalls next to an older vixtab.** A waiter of an older vixtab takes the lock in plain arrival order; the
+  line now keeps everything up to the last waiter that said nothing about itself in arrival order, so a newer and an older merge
+  can no longer wait on each other with the lock free. Behind that waiter the order is as before.
+- **The expected wait counts waiters that said nothing.** The holder and each waiter from an older vixtab are counted at the recent
+  median locked run (5 min with no history): `expected wait ~4m10s (2 from an older vixtab counted at the median)` instead of
+  "at least 0s"; `vixtab session queue` shows `expects ? (older vixtab)` for them.
+
+## 0.12.0 — 2026-12-18
+
+- **The merge line is shortest first, with aging.** Merges waiting for `merge-main` are ordered by the locked run each one
+  expects: as long as its `pre` phase took, or what its test command declared during the `pre` run in the file named by
+  `VIXTAB_LOCKED_ESTIMATE` (`15`, `15s`, `2m`); without a `pre` phase the recent median, without a test command 10 s. While
+  `main` is still the commit a merge's tests passed on (`testedOn` in its queue ticket), it only has to push: it expects no
+  test run, and of such merges the one whose re-test that saves is the longest goes first. Every waiter ranks the line as of
+  the current `main` (read from the ref file each second, and again right before it takes the lock), so a push reorders it at
+  once. A merge that has waited longer than `merge.aging` (default `2`) × the median of the recent locked runs (at least 1 minute) is never
+  passed again. Each locked phase is recorded in `<locks>/merge-main.history.json` (last 30). A waiting merge prints its place
+  and expected wait (`== Waiting for the merge lock "merge-main": 3 of 5 in line, expected wait ~4m10s; this merge expects
+  15s; holder: …`), again when its place changes, and once it has the lock each later merge that passed it and why. Board
+  edits and other callers of the lock keep arrival order, ahead of merges that may still be passed. `merge.shortFirst: false`
+  keeps arrival order for everyone. In a test repository, 4 tickets (tests of 20, 15, 3 and 1 s; the 2 short ones finished
+  last) queued behind a busy lock: in arrival order the short ones took 38 s and 32 s from start to push and the lock waits
+  added up to 81 s; shortest first, 16 s and 11 s, 44 s of waits, and the whole batch ended 5 s sooner (the 20 s ticket used
+  the push-only turn).
+- **A conflict shows up while waiting.** While a merge waits for the lock, each time `main` moves (a push from this
+  repository updates the remote-tracking ref; a fetch every 60 s sees the others) and right before it takes the lock, `git
+  merge-tree --write-tree` checks the branch against the new `main`. On a conflict the merge leaves the line without taking
+  the lock, rebases and stops as before (exit 4, the worktree mid-rebase); the `failed` event has reason `conflict` and the
+  conflicting `files` (also for a conflict found under the lock), and the error names them (`Rebase conflict in a.txt.
+  Resolve it in …`). Merged again within 30 minutes, the ticket keeps the place it had. `merge.watchConflicts: false` turns
+  the watch off; it needs git 2.38 or later and turns itself off on an older git.
+- **The locked phase never waits for a heavy slot and runs at normal priority.** Holding `merge-main`, the tests take a
+  reserved slot at once (`heavy-locked-<n>` in the machine's lock folder, outside the shared slots, listed by `vixtab heavy
+  --show` and `vixtab status`, counted in the RAM the gate keeps for runs that just started; a `vixtab heavy` inside it takes
+  no second slot), and run at normal CPU priority (Windows NORMAL, Linux without `nice`). The `pre` phase still waits for a
+  shared slot at low priority. `merge.lockedSlot: false` and `merge.lockedPriority: "low"` restore the old behaviour.
+- **`merged` and `failed` events carry `queue`:** the place and line length at entry (`position`, `waiting`), the expected
+  locked run (`expectSec`), the aging limit (`agingSec`), `order`, `keptPlace`, the merges that passed it with the reason
+  (`overtaken`), and `left: "conflict"` when it left the line early; `vixtab events` without `--json` shows it as
+  `queue=place:2/4,overtaken:1,left:conflict`. `vixtab session queue` adds the merge line: the holder (for how long, what it
+  expects, what it is doing), each waiting merge in order with its expected run, time in line and expected wait, and the
+  recent locked runs' median.
+- The holder's fetch under the lock is tried again when another fetch of the repository holds the ref lock for a moment, as
+  the `pre` phase's already was.
+
 ## 0.11.0 — 2026-12-09
 
 - **`ticket done` no longer leaves `node_modules` behind on Windows; run `vixtab worktree prune` once to reclaim the space

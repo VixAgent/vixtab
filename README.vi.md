@@ -35,8 +35,8 @@ worktree git riêng và vào nhánh `main` qua hàng đợi gộp có chạy tes
   đóng khi hết tab. Mở tab không gọi model nên không tốn token, và không phải bấm cho phép tin cậy thư mục khi thư mục đang mở
   trong VS Code. Phiếu đơn giản có thể chạy trên mô hình rẻ hơn (`vixtab ticket new … --model sonnet`) cho riêng tab đó; mô hình
   mặc định của bạn được giữ nguyên.
-- **Song song không xung đột.** Khoá nguyên tử, mỗi phiếu một worktree và một nhánh, hàng đợi gộp tuần tự, đến trước gộp
-  trước: rebase, chạy test, rồi mới đẩy; trạng thái ✅ DONE chỉ được ghi sau khi mã đã lên `main`. Test đỏ không bao giờ vào
+- **Song song không xung đột.** Khoá nguyên tử, mỗi phiếu một worktree và một nhánh, hàng đợi gộp tuần tự (phiếu ngắn trước,
+  phiếu chờ lâu không bị vượt mãi): rebase, chạy test, rồi mới đẩy; trạng thái ✅ DONE chỉ được ghi sau khi mã đã lên `main`. Test đỏ không bao giờ vào
   `main`. Phiếu giữ được mã và nhánh do hệ thống khác đặt (`ticket new … --id JOB-12`, `ticket claim JOB-12 --branch job/abc-12
   --from origin/dev`).
 - **Kiểm thử song song, chỉ giữ khoá khi đẩy.** Khi có lệnh kiểm thử, `ticket merge` (và `ticket finish`) fetch, rebase lên
@@ -48,6 +48,28 @@ worktree git riêng và vào nhánh `main` qua hàng đợi gộp có chạy tes
   qua `pre`; chỉ có khi kiểm thử lại trong khoá) và `VIXTAB_CHANGED_FILES` (tệp liệt kê các tệp phiếu thay đổi so với
   `VIXTAB_BASE`, mỗi dòng 1 tệp, gồm cả tệp bị xoá và đổi tên; tệp này nằm trong thư mục git của worktree), để cổng kiểm thử
   của dự án bỏ qua phần phiếu không chạm tới.
+- **Phiếu merge ngắn không chờ sau phiếu dài; không phiếu nào chờ mãi.** Hàng chờ khoá `merge-main` xếp theo thời gian giữ
+  khoá mà mỗi lần merge dự kiến: bằng thời gian giai đoạn `pre` đã chạy, hoặc bằng thời lượng mà lệnh kiểm thử tự khai
+  trong lượt `pre`: ghi `15`, `15s` hay `2m` vào tệp mà biến `VIXTAB_LOCKED_ESTIMATE` chỉ tới (phiếu chỉ sửa tài liệu có lượt
+  kiểm thử lại trong khoá chỉ mất vài giây thì khai như vậy, dù lượt `pre` đầy đủ chạy lâu); không có giai đoạn `pre`
+  thì lấy trung vị các lượt gần đây; không có lệnh kiểm thử thì 10 giây. Khi `main` vẫn là commit mà kiểm thử của 1 lần merge
+  đã đạt trên đó, lần merge ấy chỉ cần đẩy, không phải kiểm thử lại; trong các lần merge như vậy, lần nào tiết kiệm được lượt
+  kiểm thử lại dài nhất thì đi trước (chỉ 1 lần được lượt đó, vì lần đẩy của nó làm `main` đổi). Mọi lần merge đang chờ đều xếp
+  hàng theo `main` hiện tại, nên 1 lần đẩy làm hàng chờ xếp lại ngay. Lượt ngắn đi trước, trừ khi 1 lần merge đã chờ quá
+  `merge.aging` (mặc định `2`) × trung vị các lượt giữ khoá gần đây (ít nhất 1 phút; khi chưa có số đo thì coi trung vị là
+  5 phút): từ đó không lần merge nào vượt được nó nữa. Lần merge đang chờ in vị trí, ví dụ `== Waiting for the merge lock
+  "merge-main": 3 of 5 in line, expected wait ~4m10s; this merge expects 15s; holder: …`, in lại khi vị trí đổi; khi lấy được
+  khoá thì in các lần merge đến sau đã vượt nó và lý do. `vixtab session queue` cho xem người giữ khoá và cả hàng chờ theo thứ
+  tự, kèm thời gian dự kiến, thời gian đã chờ và thời gian còn phải chờ của từng lần merge. `"merge": { "shortFirst": false }`
+  giữ thứ tự đến trước, gộp trước.
+- **Xung đột lộ ra khi đang chờ, không phải khi tới đầu hàng.** Trong lúc chờ, mỗi khi `main` đổi (lần đẩy từ chính repo này
+  cập nhật nhánh theo dõi remote; cứ 60 giây fetch 1 lần để thấy lần đẩy từ nơi khác, trừ khi đang đứng đầu hàng) và ngay trước
+  khi lấy khoá, `git merge-tree --write-tree` so nhánh của phiếu với `main` mới. Có xung đột thì rời hàng ngay, không lấy khoá,
+  rồi rebase và dừng như trước: mã thoát 4, worktree dừng giữa chừng rebase, sự kiện `failed` có lý do `conflict` và danh sách
+  tệp xung đột (`files`). Gỡ xung đột xong, chạy lại `merge` trong vòng 30 phút thì phiếu giữ vị trí cũ trong hàng, vì nó chưa
+  dùng khoá. `"merge": { "watchConflicts": false }` tắt việc theo dõi này (cần git 2.38 trở lên). Sự kiện `merged`, `failed`
+  có thêm `queue`: vị trí và độ dài hàng lúc vào (`position`, `waiting`), thời gian dự kiến (`expectSec`), ngưỡng chờ
+  (`agingSec`), `order`, `keptPlace`, các lần merge đã vượt và lý do (`overtaken`), `left: "conflict"` khi rời hàng sớm.
 - **Kiểm thử treo không giữ hàng đợi.** Mỗi lượt kiểm thử bị dừng sau `merge.testTimeout` (mặc định `30m`; nhận `45m`, `2h`,
   `900s`, số giây, `0` = không giới hạn; `VIXTAB_MERGE_TEST_TIMEOUT`, `--test-timeout <thời lượng>`), cùng mọi tiến trình nó
   đã mở (`taskkill /T /F` trên Windows; nơi khác: cả nhóm tiến trình, SIGTERM rồi SIGKILL sau 5 giây). Lệnh merge in
@@ -57,8 +79,11 @@ worktree git riêng và vào nhánh `main` qua hàng đợi gộp có chạy tes
   chờ ô nặng); sự kiện `merged`, `failed` ghi cùng các số này, tính bằng giây (`timings`, có `waitSlot`).
 - **Nhiều phiếu merge cùng lúc không làm quá tải máy.** Mỗi lượt kiểm thử của merge (cả 2 giai đoạn, cả `ticket finish`) chờ 1
   ô nặng của máy, dùng chung với `vixtab heavy` và mọi dự án khác, rồi giữ ô tới khi lượt kiểm thử kết thúc (đạt, đỏ hay quá
-  giờ). Khi phải chờ, lệnh in 1 dòng nêu lý do (hết ô, RAM, CPU). Giai đoạn `pre` chờ ngoài mọi khoá; giai đoạn `locked` chờ
-  trong khi giữ `merge-main` và in rõ điều đó. Kiểm thử chạy ở mức ưu tiên CPU thấp, mặc định không giới hạn bộ nhớ (cổng
+  giờ). Khi phải chờ, lệnh in 1 dòng nêu lý do (hết ô, RAM, CPU). Giai đoạn `pre` chờ ngoài mọi khoá. Giai đoạn `locked` là
+  đường găng của dự án: khi đang giữ `merge-main` nó không chờ ô, mà lấy ngay 1 ô dành riêng (`heavy-locked-<n>`, ngoài các ô
+  dùng chung; `"merge": { "lockedSlot": false }`: chờ ô dùng chung trong khi giữ khoá và in rõ điều đó), và chạy kiểm thử ở mức
+  ưu tiên CPU bình thường (`"merge": { "lockedPriority": "low" }` giữ mức thấp). Giai đoạn `pre` chạy ở mức ưu tiên CPU
+  thấp. Kiểm thử mặc định không giới hạn bộ nhớ (cổng
   kiểm thử đã đạt trước đây không được đỏ vì giới hạn mới); `"merge": { "mem": "8G" }` đặt giới hạn theo cơ chế của
   `heavy.cap`, hạn giờ kiểm thử vẫn dừng toàn bộ lượt chạy. `--no-heavy`, `"merge": { "heavy": false }` hoặc
   `VIXTAB_MERGE_HEAVY=0` cho chạy ngay. Không bọc `ticket merge` trong `vixtab heavy`; `vixtab heavy` hay merge chạy bên trong
@@ -76,7 +101,7 @@ worktree git riêng và vào nhánh `main` qua hàng đợi gộp có chạy tes
   lại test. Máy hết chỗ thì phiếu xếp hàng, mở khi có phiên đóng (`--wait-gate`: lệnh mở tự chờ cổng mở). Phiên điều phối mở mọi
   phiếu sẵn sàng bằng 1 lệnh (`vixtab session open T-001 T-002 …`). Mỗi cửa sổ tự ghi số tab của nó ra tệp, nên VixTab không phải
   hỏi cửa sổ nào; các lệnh mở của 1 dự án chỉ chờ nhau vài giây lúc kiểm cổng
-  tài nguyên, theo thứ tự đến (`vixtab session queue` cho xem hàng chờ). Một phiên phiếu cũng có thể tự chờ phiếu khác
+  tài nguyên, theo thứ tự đến (`vixtab session queue` cho xem hàng chờ mở phiên và hàng chờ merge). Một phiên phiếu cũng có thể tự chờ phiếu khác
   (`vixtab wait --as T-005 T-003`).
 - **Sự kiện máy đọc được.** Mỗi thay đổi của phiếu hoặc phiên ghi thêm 1 dòng JSON vào `<home>/events.jsonl`
   (`claimed`, `session_started`, `ask`, `answered`, `merged`, `pushed`, `done`, `failed`, `exit`, `released`), với `seq`

@@ -25,9 +25,12 @@ Ticket and instructions: $ARGUMENTS (or the message you received). `vt` = `~/.vi
    waits in line and pushes (it tests again under the lock only when main moved meanwhile). The tests get `VIXTAB_PHASE`
    (`pre` | `locked`), `VIXTAB_BASE` (main commit rebased on), `VIXTAB_TESTED` (commit that passed `pre`, on a locked
    re-test) and `VIXTAB_CHANGED_FILES` (file listing the ticket's changed files). Each test run first waits for a heavy slot
-   of the machine and says why (slots busy, RAM, CPU): let it wait. Do not wrap `ticket merge` in `vt heavy`.
+   of the machine and says why (slots busy, RAM, CPU): let it wait. Do not wrap `ticket merge` in `vt heavy`. The line for
+   the lock is shortest expected run first (a pre run may write its locked re-run's length, e.g. `15s`, to the file
+   `$VIXTAB_LOCKED_ESTIMATE`); a merge whose branch conflicts with a main that moved while it waits leaves the line (exit 4).
    Red tests ⇒ nothing is pushed: fix and merge again.
-   Rebase conflict ⇒ resolve in the worktree, `git add <files>`, `GIT_EDITOR=true git rebase --continue`, merge again.
+   Rebase conflict ⇒ resolve in the worktree, `git add <files>`, `GIT_EDITOR=true git rebase --continue`, merge again (within
+   30 min it keeps its place in line).
    Trust only merge's exit code (do not pipe it through `tail`): exit 9 ⇒ the remote could not be reached, nothing was pushed:
    merge again in a minute; exit 124 ⇒ the tests timed out and were stopped: find what hangs (an open handle, a server, a
    transaction), do not just retry; never run `ticket done` before a merge exited 0.

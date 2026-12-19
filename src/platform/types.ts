@@ -44,9 +44,10 @@ export interface Platform {
   runCapped(cmd: string[], capMB: number, mode?: CapMode): Promise<number>;
   /**
    * The command line that starts `cmd` capped and at low priority as a process of its own (a headless run in the background);
-   * its PID is the run's. Windows: null (the cap is a job object, which a command line cannot carry).
+   * its PID is the run's. `low` = false: at the priority of this process instead. Windows: null (the cap is a job object,
+   * which a command line cannot carry).
    */
-  cappedArgv(cmd: string[], capMB: number, mode?: CapMode): string[] | null;
+  cappedArgv(cmd: string[], capMB: number, mode?: CapMode, low?: boolean): string[] | null;
   /**
    * Make a child that was just started detached, and everything it starts, stoppable as one by `stopGroup`. Windows: a job
    * object named `name` that this process keeps open (when it exits, whatever is left in the job is stopped); Linux: nothing

@@ -12,16 +12,18 @@
 // and the lock is released on the way out.
 // Each run of a merge's test command (gateTests) first waits for a heavy slot of the machine (merge.heavy, src/core/heavy.ts),
 // so a burst of finished tickets of every project does not start more test runs than the machine holds; it runs at low CPU
-// priority, capped by merge.mem when set.
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+// priority, capped by merge.mem when set. The locked phase is the project's critical path: its tests take a reserved slot at
+// once (merge.lockedSlot) and run at normal priority (merge.lockedPriority). The line for the lock: src/core/mergequeue.ts.
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { setPriority, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { platform } from "../platform/index.ts";
 import { type Config, mainRef } from "./config.ts";
-import { type HeavyRelease, SLOT_ENV, inheritedSlot, slotMarker, takeHeavySlot } from "./heavy.ts";
+import { type HeavyRelease, SLOT_ENV, inheritedSlot, slotMarker, takeHeavySlot, takeLockedSlot } from "./heavy.ts";
 import { Locks } from "./locks.ts";
+import { BOARD_EDIT, MERGE_LOCK, type QueueInfo, SHORT_HOLD_MS, expectedLockedMs, newQueueInfo, recordLockedRun, takeMergeLock } from "./mergequeue.ts";
 import { type RunBox, git, gitOk, gitRemote, gitRemoteOk, remoteFailure, run, runBounded, unreachable, withPipefail } from "./run.ts";
-import { IS_WIN, VixError, fail, fmtLimit, fmtMB, fmtSec, native } from "./util.ts";
+import { IS_WIN, VixError, fail, fmtLimit, fmtMB, fmtSec, native, parseDurationSec } from "./util.ts";
 
 export const locksOf = (c: Config) => new Locks(c.locks);
 /** One fetch of main, its result for the caller to check (doctor, wait): no retries. */
@@ -103,14 +105,36 @@ export function changedFilesList(W: string, base: string): string {
 }
 
 /**
+ * The file a pre run may write the expected length of its locked re-run into (VIXTAB_LOCKED_ESTIMATE): a duration such as
+ * 15, 15s, 2m. In the worktree's own git folder, removed before each pre run.
+ */
+const estimateFile = (W: string) => gitOk(W, "rev-parse", "--path-format=absolute", "--git-path", "vixtab/locked-estimate").trim();
+/** What the last pre run declared about its locked re-run, in ms; null: nothing (or not a duration). */
+export function declaredEstimateMs(W: string): number | null {
+  try {
+    const sec = parseDurationSec(readFileSync(estimateFile(W), "utf8").trim());
+    return sec === null ? null : sec * 1000;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Run the test command once, in worktree W, with VIXTAB_PHASE, VIXTAB_BASE, VIXTAB_TESTED and VIXTAB_CHANGED_FILES set (so a
- * project's gate can test less), within the time limit. The one place a merge runs its tests.
+ * project's gate can test less), within the time limit. The one place a merge runs its tests. A pre run also gets
+ * VIXTAB_LOCKED_ESTIMATE: a file where it may say how long its run under the lock would take (the merge line's order).
  */
 export async function runTestCommand(W: string, test: string[], r: TestRun): Promise<{ code: number; timedOut: boolean }> {
   const env: Record<string, string | undefined> = {
     ...process.env, VIXTAB_PHASE: r.phase, VIXTAB_BASE: r.base, VIXTAB_TESTED: r.tested, VIXTAB_CHANGED_FILES: changedFilesList(W, r.base),
   };
   if (!r.tested) delete env.VIXTAB_TESTED;
+  delete env.VIXTAB_LOCKED_ESTIMATE;
+  if (r.phase === "pre") {
+    const f = estimateFile(W);
+    rmSync(f, { force: true });
+    env.VIXTAB_LOCKED_ESTIMATE = f;
+  }
   if (r.slot) env[SLOT_ENV] = r.slot;
   const cmd = withPipefail(test);
   return runBounded(cmd, W, env, !!r.toStderr, r.timeoutSec * 1000, r.box?.(cmd));
@@ -118,22 +142,23 @@ export async function runTestCommand(W: string, test: string[], r: TestRun): Pro
 
 let boxes = 0;
 /**
- * How a merge's test command `cmd` is held besides its slot: low CPU priority always; with merge.mem a memory cap by
- * heavy.cap's mechanism (as vixtab heavy). Linux: the cap's wrappers or nice, which exec the command (its process group, which
- * the timeout stops, stays the same). Windows: the started process gets BELOW_NORMAL (what it starts inherits it) and, with a
- * cap, a job object with that memory limit, which the timeout terminates before the tree kill.
+ * How a merge's test command `cmd` is held besides its slot: low CPU priority (unless `low` is false: the locked phase with
+ * merge.lockedPriority "normal"); with merge.mem a memory cap by heavy.cap's mechanism (as vixtab heavy). Linux: the cap's
+ * wrappers or nice, which exec the command (its process group, which the timeout stops, stays the same); not low: no nice.
+ * Windows: the started process gets BELOW_NORMAL, or NORMAL when not low (what it starts inherits it) and, with a cap, a job
+ * object with that memory limit, which the timeout terminates before the tree kill.
  */
-export function testBox(c: Config, cmd: string[]): RunBox {
+export function testBox(c: Config, cmd: string[], low = true): RunBox {
   const capMB = c.merge.memMB;
   if (!IS_WIN) {
-    if (capMB) return { argv: platform.cappedArgv(cmd, capMB, c.heavy.cap) ?? cmd };
-    return Bun.which("nice") ? { argv: ["nice", "-n", "10", ...cmd] } : {};
+    if (capMB) return { argv: platform.cappedArgv(cmd, capMB, c.heavy.cap, low) ?? cmd };
+    return low && Bun.which("nice") ? { argv: ["nice", "-n", "10", ...cmd] } : {};
   }
   const job = `Local\\vixtab-merge-tests-${process.pid}-${++boxes}`;
   return {
     started: (pid) => {
       try {
-        setPriority(pid, 10);
+        setPriority(pid, low ? 10 : 0);
       } catch {} // ended already
       if (capMB && !platform.contain(pid, job, capMB)) console.error(`  vixtab: the tests could not be put in a job object — not capped at ${fmtMB(capMB)}`);
     },
@@ -144,8 +169,10 @@ export function testBox(c: Config, cmd: string[]): RunBox {
 /**
  * One run of a merge's test command (pre or locked phase, or ticket finish --push-branch): with `heavy`, first a heavy slot of
  * the machine — none when this merge runs inside a run that holds one (VIXTAB_HEAVY_SLOT) — held until the run ends, red,
- * timed out or thrown. Waiting prints one line with the reason; `lockHeld`: the merge waits holding "merge-main". The slot's
- * admission counts the run at merge.mem, else heavy.mem. waitedMs: how long it waited, null when no slot was asked for.
+ * timed out or thrown. Waiting prints one line with the reason. `lockHeld` (the locked phase, holding "merge-main"): a
+ * reserved slot taken at once (merge.lockedSlot; false: it waits for a shared one holding the lock) and normal CPU priority
+ * (merge.lockedPriority). The slot's admission counts the run at merge.mem, else heavy.mem. waitedMs: how long it waited,
+ * null when it did not wait for a shared slot.
  */
 export async function gateTests(
   c: Config,
@@ -157,7 +184,10 @@ export async function gateTests(
   let release: HeavyRelease | null = null, waitedMs: number | null = null;
   const inside = o.heavy ? inheritedSlot() : null;
   if (inside) console.log(`   inside heavy slot ${inside}, held by the run that started this merge: no second slot`);
-  else if (o.heavy) {
+  else if (o.heavy && o.lockHeld && c.merge.lockedSlot) {
+    release = takeLockedSlot(c, { capMB: c.merge.memMB ?? c.heavy.memMB, note: `merge tests (${r.phase}, holding ${MERGE_LOCK}) in ${basename(W)}: ${withPipefail(test).join(" ")}`.slice(0, 160) });
+    console.log(`   reserved slot ${release.slot} (the merge lock's holder does not wait for the shared slots)`);
+  } else if (o.heavy) {
     const t0 = Date.now();
     let told = false;
     release = await takeHeavySlot(c, {
@@ -176,7 +206,8 @@ export async function gateTests(
     waitedMs = Date.now() - t0;
   }
   try {
-    const box = (cmd: string[]) => testBox(c, cmd);
+    const low = !(o.lockHeld && c.merge.lockedPriority === "normal");
+    const box = (cmd: string[]) => testBox(c, cmd, low);
     return { ...(await runTestCommand(W, test, { ...r, slot: release ? slotMarker(release.slot) : r.slot, box })), waitedMs };
   } finally {
     release?.();
@@ -192,22 +223,32 @@ async function mergeTests(c: Config, W: string, test: string[], r: TestRun, why:
   if (code !== 0) fail(`Tests failed (exit ${code}) — NOT pushed to ${c.branch}.`, code);
 }
 
+/** A rebase conflict (exit 4): `files` are the conflicting files, for the failed event. */
+export class ConflictError extends VixError {
+  constructor(message: string, public files: string[]) {
+    super(message, 4);
+  }
+}
+
 /** Rebase worktree W on main as fetched; a conflict stops the merge (exit 4) with the worktree mid-rebase. Returns main's sha. */
 function rebaseOnMain(c: Config, W: string): string {
   const rebase = git(W, "rebase", "-q", mainRef(c));
   if (rebase.code !== 0) {
-    if (rebasing(W))
-      fail(`Rebase conflict. Resolve it in ${native(W)} (git add <files>; GIT_EDITOR=true git rebase --continue), then run merge again.`, 4);
+    if (rebasing(W)) {
+      const files = git(W, "diff", "--name-only", "--diff-filter=U").out.split("\n").map((l) => l.trim()).filter(Boolean);
+      const shown = files.length ? ` in ${files.slice(0, 10).join(", ")}${files.length > 10 ? ` and ${files.length - 10} more` : ""}` : "";
+      throw new ConflictError(`Rebase conflict${shown}. Resolve it in ${native(W)} (git add <files>; GIT_EDITOR=true git rebase --continue), then run merge again.`, files);
+    }
     fail(`git rebase -q ${mainRef(c)} (in ${W}) failed — NOT pushed to ${c.branch}:\n${(rebase.err || rebase.out).trim()}`);
   }
   return gitOk(W, "rev-parse", mainRef(c)).trim();
 }
 
 /**
- * Fetch main without the lock: another fetch in this repository (another merge's pre phase, wait, doctor) may hold the
- * lock file of the remote-tracking ref for a moment — tried again a few times.
+ * Fetch main while other fetches in this repository may run (another merge's pre phase or its conflict watch, wait, doctor):
+ * one of them may hold the lock file of the remote-tracking ref for a moment — tried again a few times.
  */
-function fetchMainUnlocked(c: Config, W: string, after: string): void {
+function fetchMainShared(c: Config, W: string, after: string): void {
   for (let attempt = 1; ; attempt++) {
     try {
       return fetchMainOk(c, W, after);
@@ -231,18 +272,22 @@ export type PushHooks = {
   heavy?: boolean;
   /** Filled in as the merge goes (also when it fails), for the caller's timings line and events. */
   timings?: MergeTimings;
+  /** Filled in while the merge waits in line for the lock (also when it fails), for the caller's events. */
+  queue?: QueueInfo;
 };
 
 /**
  * Rebase worktree W's branch on main, test, push to main. With a test command, in 2 phases:
  *  - pre, without the lock: fetch, rebase, tests. Red ⇒ stop, the lock is never taken. Merges of several tickets test at once.
+ *  - in line for "merge-main" (mergequeue.ts: shortest expected locked run first, with aging; leaves the line on a conflict
+ *    with a main that moved meanwhile — exit 4, the lock never taken).
  *  - locked, under "merge-main": fetch again. Main still the commit the tests ran on and HEAD still the tested commit ⇒ push
  *    at once. Otherwise rebase on the new main and test again, under the lock (red ⇒ not pushed).
  * So the commit pushed has always passed the test command on top of the exact main it is pushed onto. Without a test command,
  * or with pre = false: the locked phase alone (fetch, rebase, afterRebase, tests, push), as before.
  */
 export async function pushFromWorktree(c: Config, W: string, test: string[] = [], hooks: PushHooks = {}): Promise<void> {
-  const t = hooks.timings ?? newTimings();
+  const t = hooks.timings ?? newTimings(), info = hooks.queue ?? newQueueInfo();
   const timeoutSec = hooks.timeoutSec ?? c.merge.testTimeoutSec, toStderr = hooks.testsToStderr;
   const heavy = hooks.heavy ?? c.merge.heavy;
   const notPushed = `NOT pushed to ${c.branch}: nothing was merged. Run the command again when ${c.remote} can be reached.`;
@@ -253,7 +298,7 @@ export async function pushFromWorktree(c: Config, W: string, test: string[] = []
     if (test.length && (hooks.pre ?? c.merge.pre)) {
       const t0 = Date.now(), w0 = t.waitSlot ?? 0;
       try {
-        fetchMainUnlocked(c, W, notPushed);
+        fetchMainShared(c, W, notPushed);
         const base = rebaseOnMain(c, W);
         await mergeTests(c, W, test, { phase: "pre", base, timeoutSec, toStderr }, `before the merge lock, on ${base.slice(0, 10)}`, t, { heavy });
         tested = { base, head: gitOk(W, "rev-parse", "HEAD").trim() };
@@ -261,11 +306,28 @@ export async function pushFromWorktree(c: Config, W: string, test: string[] = []
         t.pre = phaseMs(t0, w0);
       }
     }
+    // The locked run this merge expects: what its pre run declared, else as long as the pre phase took; without a pre phase
+    // the recent median; without tests, a few seconds.
+    const expectMs = !test.length ? SHORT_HOLD_MS : tested ? (declaredEstimateMs(W) ?? t.pre!) : expectedLockedMs(c);
     const t1 = Date.now();
-    const release = await locksOf(c).take("merge-main", Infinity, `merge ${native(W)}`, { queue: true });
-    t.waitLock = Date.now() - t1;
+    let release: () => void;
     try {
-      fetchMainOk(c, W, notPushed);
+      release = await takeMergeLock(c, W, {
+        note: `merge ${native(W)}`,
+        expectMs,
+        base: tested?.base ?? (git(W, "rev-parse", "-q", "--verify", `${mainRef(c)}^{commit}`).out.trim() || null),
+        tested: tested?.base ?? null,
+        info,
+        rebase: () => rebaseOnMain(c, W),
+      });
+    } finally {
+      t.waitLock = Date.now() - t1; // also when it left the line on a conflict
+    }
+    const held = Date.now(), L = locksOf(c);
+    let testsRan = false;
+    try {
+      L.setStatus(MERGE_LOCK, "fetching main");
+      fetchMainShared(c, W, notPushed);
       const main = gitOk(W, "rev-parse", mainRef(c)).trim(), head = gitOk(W, "rev-parse", "HEAD").trim();
       if (tested && main === tested.base && head === tested.head) {
         t.lockedSkipped = true;
@@ -274,18 +336,22 @@ export async function pushFromWorktree(c: Config, W: string, test: string[] = []
       } else {
         const t2 = Date.now(), w2 = t.waitSlot ?? 0;
         try {
+          L.setStatus(MERGE_LOCK, `rebasing on ${c.branch}`);
           const base = rebaseOnMain(c, W);
           hooks.afterRebase?.();
           if (test.length) {
             const why = tested
               ? `${tested.base === base ? "the branch" : c.branch} moved since the pre run, on ${base.slice(0, 10)}`
               : `under the merge lock, on ${base.slice(0, 10)}`;
+            L.setStatus(MERGE_LOCK, `tests under the lock (${why})`);
+            testsRan = true;
             await mergeTests(c, W, test, { phase: "locked", base, tested: tested?.head, timeoutSec, toStderr }, why, t, { heavy, lockHeld: true });
           }
         } finally {
           if (test.length) t.locked = phaseMs(t2, w2);
         }
       }
+      L.setStatus(MERGE_LOCK, "pushing");
       const t3 = Date.now();
       gitRemoteOk(W, ["push", "-q", c.remote, `HEAD:${c.branch}`], `NOT pushed to ${c.branch} (or not confirmed): run the command again.`);
       t.push = Date.now() - t3;
@@ -293,6 +359,7 @@ export async function pushFromWorktree(c: Config, W: string, test: string[] = []
       t.total = Date.now() - t.start;
       await hooks.afterPush?.();
     } finally {
+      recordLockedRun(c, { at: new Date(held).toISOString(), holdMs: Date.now() - held, lockedMs: testsRan ? t.locked : null, pushOnly: t.lockedSkipped });
       release();
     }
   } finally {
@@ -309,7 +376,7 @@ export type MainEdit = (read: (path: string) => string | null, base: string) => 
  * or null to do nothing. It runs again when the push is rejected (someone pushed without the lock).
  */
 export async function commitOnMain(c: Config, message: string, edit: MainEdit): Promise<string | null> {
-  const release = await locksOf(c).take("merge-main", Infinity, message.slice(0, 80), { queue: true });
+  const release = await locksOf(c).take(MERGE_LOCK, Infinity, message.slice(0, 80), { queue: true, expect: BOARD_EDIT });
   try {
     return commitOnMainHeld(c, message, edit);
   } finally {

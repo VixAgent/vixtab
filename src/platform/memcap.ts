@@ -128,22 +128,23 @@ export function describeCap(p: CapPlan): string {
 export const capIsStrong = (p: CapPlan) => p.kind === "systemd" || p.kind === "cgroup";
 
 /**
- * The command line that runs `cmd` capped and at low CPU priority. `cgroupDir` is the run's child cgroup (from
- * `prepareCgroup`). Each wrapper execs the next, so the PID of the started process stays the PID of the run.
+ * The command line that runs `cmd` capped and at low CPU priority (`low` = false: at the priority of this process, the
+ * locked phase of a merge). `cgroupDir` is the run's child cgroup (from `prepareCgroup`). Each wrapper execs the next, so the
+ * PID of the started process stays the PID of the run.
  */
-export function cappedArgv(p: CapPlan, cmd: string[], capMB: number, cgroupDir?: string): string[] {
-  const nice = ["nice", "-n", "10", ...cmd];
+export function cappedArgv(p: CapPlan, cmd: string[], capMB: number, cgroupDir?: string, low = true): string[] {
+  const inner = low ? ["nice", "-n", "10", ...cmd] : cmd;
   switch (p.kind) {
     case "systemd":
-      return ["systemd-run", ...(p.user ? ["--user"] : []), "--scope", "-q", "-p", `MemoryMax=${capMB}M`, "-p", "MemorySwapMax=4G", "--nice=10", "--", ...cmd];
+      return ["systemd-run", ...(p.user ? ["--user"] : []), "--scope", "-q", "-p", `MemoryMax=${capMB}M`, "-p", "MemorySwapMax=4G", ...(low ? ["--nice=10"] : []), "--", ...cmd];
     case "cgroup":
       if (!cgroupDir) throw new Error("cappedArgv: a cgroup plan needs the run's cgroup (prepareCgroup)");
       // The shell moves itself into the cgroup, then becomes the command: nothing runs outside the cap.
-      return ["sh", "-c", 'echo $$ > "$1/cgroup.procs" || exit 125; shift; exec "$@"', "vixtab-cap", cgroupDir, ...nice];
+      return ["sh", "-c", 'echo $$ > "$1/cgroup.procs" || exit 125; shift; exec "$@"', "vixtab-cap", cgroupDir, ...inner];
     case "prlimit":
-      return [p.bin, `--as=${capMB * PRLIMIT_FACTOR * 1048576}`, "--", ...nice];
+      return [p.bin, `--as=${capMB * PRLIMIT_FACTOR * 1048576}`, "--", ...inner];
     case "none":
-      return nice;
+      return inner;
   }
 }
 

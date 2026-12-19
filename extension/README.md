@@ -111,8 +111,13 @@ thread.
   the board. Tickets claimed or finished at the same moment never conflict on the board.
 - **A hung test cannot hold the queue:** a test run is stopped, with everything it started, after `merge.testTimeout`
   (30 minutes by default); the merge exits 124 and pushes nothing.
+- **Short merges first, nobody waits forever:** the line for the merge lock puts the shortest expected locked run first; a
+  merge that has waited past its aging limit is no longer passed. While waiting, a merge whose branch now conflicts with a
+  `main` that moved leaves the line at once (exit 4) instead of finding out at the head, and keeps its place when it comes
+  back. `vixtab session queue` shows the line with each expected wait.
 - **A burst of merges does not drown the machine:** each test run of a merge waits for a heavy slot of the machine, shared
-  by every project, and runs at low CPU priority (`merge.mem` caps its memory; `--no-heavy` starts at once).
+  by every project, and runs at low CPU priority (`merge.mem` caps its memory; `--no-heavy` starts at once). The merge lock's
+  holder never waits for a slot: its tests take a reserved one at once and run at normal priority.
 - **Red tests never land.** Tests always run with `pipefail`, so `… | tail` cannot hide a failure, and `done` refuses to
   finish a ticket whose branch is not on `main`.
 - **Network failures are loud.** Fetch and push are tried again while the remote cannot be reached; if it still fails,

@@ -20,8 +20,9 @@ import { emitEvent } from "../core/events.ts";
 import { markAsked, runOf, runsOf } from "../core/headless-runs.ts";
 import { type TabEvent, readTabLog } from "../core/tabs.ts";
 import {
-  type PushHooks, TEST_TIMEOUT_EXIT, fetchMain, gateTests, newTimings, pushFromWorktree, rebasing, timingSeconds, timingsLine,
+  ConflictError, type PushHooks, TEST_TIMEOUT_EXIT, fetchMain, gateTests, newTimings, pushFromWorktree, rebasing, timingSeconds, timingsLine,
 } from "../core/mainline.ts";
+import { newQueueInfo } from "../core/mergequeue.ts";
 import { pickPort } from "../core/ports.ts";
 import { printProcesses, processesInside, stopPids } from "../core/proc.ts";
 import { deleteTree, stayedWarning } from "../core/rmtree.ts";
@@ -68,7 +69,18 @@ vixtab board migrate moves it into the private board.
                                                The tests get VIXTAB_PHASE (pre | locked), VIXTAB_BASE (the main commit
                                                just rebased on), VIXTAB_TESTED (the commit that passed pre; set in a
                                                locked re-test) and VIXTAB_CHANGED_FILES (a file: the ticket's changed
-                                               files against VIXTAB_BASE, one per line, deleted and renamed included).
+                                               files against VIXTAB_BASE, one per line, deleted and renamed included);
+                                               a pre run also gets VIXTAB_LOCKED_ESTIMATE, a file where it may write
+                                               how long its run under the lock would take (15, 15s, 2m).
+                                               The line for the lock is shortest expected locked run first (the pre
+                                               phase's time, or what it declared; config merge.shortFirst: false =
+                                               arrival order); a merge that has waited longer than merge.aging (2) x
+                                               the recent median locked run is no longer passed. Waiting prints the
+                                               place and expected wait; vixtab session queue shows the whole line.
+                                               While waiting, each time main moves (and right before taking the
+                                               lock) git merge-tree checks the branch against it: a conflict leaves
+                                               the line without the lock, exit 4 (merge.watchConflicts: false: off);
+                                               merged again within 30 min, it keeps its place.
                                                --no-pre (config merge.pre: false): one phase, all under the lock.
                                                --test-timeout 45m | 2h | 900s | 0 (config merge.testTimeout, default 30m;
                                                VIXTAB_MERGE_TEST_TIMEOUT): a longer test run is stopped with every
@@ -76,12 +88,15 @@ vixtab board migrate moves it into the private board.
                                                for a heavy slot of this machine (shared by every project, as vixtab
                                                heavy) and holds it until it ends; waiting prints one line with the
                                                reason (slots busy, RAM, CPU). The pre phase waits without a lock; the
-                                               locked phase waits holding merge-main. --no-heavy (config merge.heavy:
-                                               false, VIXTAB_MERGE_HEAVY=0): start at once. The tests run at low CPU
-                                               priority, not memory-capped unless merge.mem is set ("8G",
+                                               locked phase takes a reserved slot at once (merge.lockedSlot: false:
+                                               it waits holding merge-main). --no-heavy (config merge.heavy: false,
+                                               VIXTAB_MERGE_HEAVY=0): start at once. The pre phase runs at low CPU
+                                               priority, the locked one at normal (merge.lockedPriority: low); not
+                                               memory-capped unless merge.mem is set ("8G",
                                                VIXTAB_MERGE_MEM: heavy.cap's mechanism). Do not wrap merge in vixtab
                                                heavy. Ends with one line of merge timings (wait-slot, tests-pre,
-                                               wait-lock, tests-locked, push, total; also in the merged / failed event).
+                                               wait-lock, tests-locked, push, total; also in the merged / failed event,
+                                               with queue: place at entry, expected run, who passed it and why, left).
                                                Fetch and push are tried again (3 times, 1 s, 2 s, 4 s) while the remote
                                                cannot be reached; every failed git step stops merge with the command and
                                                git's message, nothing pushed. Exit 4: rebase conflict; exit 9: the remote
@@ -293,11 +308,14 @@ function mergeRunOf(a: Args): MergeRun {
 
 /**
  * The steps of `ticket merge`: tests before the merge lock, then under it a push (tests again when main moved), the merged
- * event; a timings line at the end, pushed or not, and the same numbers in the merged / failed event. Returns main before the push.
+ * event; a timings line at the end, pushed or not, and the same numbers in the merged / failed event, with what happened in
+ * the line for the lock (`queue`: place at entry, expected run, overtakes, leaving on a conflict). Returns main before the push.
  */
 async function mergeTicket(c: Config, id: string, W: string, test: string[], step: string, how: MergeRun = {}, rebased?: (base: string) => void): Promise<string> {
   let base = "";
-  const timings = newTimings();
+  const timings = newTimings(), queue = newQueueInfo();
+  // The line only for a merge that got into it (not one whose pre phase failed).
+  const inLine = () => (timings.waitLock !== null ? { queue } : {});
   try {
     await reportingFailure(
       c, id, step,
@@ -305,14 +323,15 @@ async function mergeTicket(c: Config, id: string, W: string, test: string[], ste
         pushFromWorktree(c, W, test, {
           ...how,
           timings,
+          queue,
           afterRebase: () => {
             base = git(W, "rev-parse", mainRef(c)).out.trim();
             rebased?.(base);
           },
           afterPush: () =>
-            emitEvent(c, "merged", id, { branch: branchOf(c, id), commits: commitsOf(W, base), pushed_to: `${c.remote}/${c.branch}`, timings: timingSeconds(timings) }),
+            emitEvent(c, "merged", id, { branch: branchOf(c, id), commits: commitsOf(W, base), pushed_to: `${c.remote}/${c.branch}`, timings: timingSeconds(timings), queue }),
         }),
-      () => ({ timings: timingSeconds(timings) }),
+      () => ({ timings: timingSeconds(timings), ...inLine() }),
     );
   } finally {
     console.log(timingsLine(timings));
@@ -525,7 +544,8 @@ async function reportingFailure<T>(c: Config, id: string, step: string, run: () 
           : code === NETWORK_EXIT
             ? "network"
             : "error";
-    emitEvent(c, "failed", id, { step, reason, code, message: message.split("\n")[0], ...more() });
+    const files = e instanceof ConflictError ? { files: e.files } : {};
+    emitEvent(c, "failed", id, { step, reason, code, message: message.split("\n")[0], ...files, ...more() });
     throw e;
   }
 }

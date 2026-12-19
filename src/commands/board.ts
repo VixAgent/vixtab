@@ -6,6 +6,7 @@ import { parseRows, withCurrentProtocol } from "../core/board.ts";
 import { boardDir, boardKind, boardWhere, commitOnBoard, createBoard, isLegacy, readBoardFile, syncBoard } from "../core/boardstore.ts";
 import { type Config, defaultHome, idPattern, isOwnId, loadConfig, mainRef } from "../core/config.ts";
 import { commitOnMainHeld, locksOf } from "../core/mainline.ts";
+import { BOARD_EDIT } from "../core/mergequeue.ts";
 import { git, gitOk } from "../core/run.ts";
 import { fail, native } from "../core/util.ts";
 import { activeTickets } from "./ticket.ts";
@@ -92,7 +93,7 @@ async function migrate(c: Config, a: Args): Promise<void> {
   const dry = has(a, "dry-run"), keep = has(a, "keep-on-main"), force = has(a, "force");
   const ref = mainRef(c), B = boardDir(c), cfgTarget = join(c.home, CONFIG);
   // Every write to a legacy board takes "merge-main": while it is held, nothing lands on the board between import and removal.
-  const release = dry ? () => {} : await locksOf(c).take("merge-main", Infinity, "board migrate", { queue: true });
+  const release = dry ? () => {} : await locksOf(c).take("merge-main", Infinity, "board migrate", { queue: true, expect: BOARD_EDIT });
   try {
     gitOk(c.repo, "fetch", "-q", c.remote, c.branch);
     const sha = gitOk(c.repo, "rev-parse", ref).trim();

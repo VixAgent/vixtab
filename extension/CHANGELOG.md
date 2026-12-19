@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.12.1 — 2026-12-18
+
+- No change in the extension itself. The CLI of this version: the merge line keeps arrival order up to the last waiter of an
+  older vixtab, so the 2 versions never wait on each other with the lock free during an upgrade; the expected wait counts
+  such waiters at the recent median locked run.
+
+## 0.12.0 — 2026-12-18
+
+- No change in the extension itself. The CLI of this version: the merge line for `merge-main` is shortest expected locked
+  run first with aging (`merge.shortFirst`, `merge.aging`), a waiting merge leaves the line on a conflict with a `main` that
+  moved (`merge.watchConflicts`), and the locked phase's tests take a reserved heavy slot at normal priority
+  (`merge.lockedSlot`, `merge.lockedPriority`); `vixtab session queue` shows the whole line. See the repository's CHANGELOG.
+
 ## 0.11.0 — 2026-12-09
 
 - **Remote jobs in the panel.** Connected to a job source (`vixtab remote connect <url>`), the panel shows a **Remote jobs**

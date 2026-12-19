@@ -59,8 +59,23 @@ export type Config = {
    * process tree) after this long, the merge exits 124; 0 = no limit. heavy: each test run waits for a heavy slot of the
    * machine first (src/core/heavy.ts) and holds it while it runs. memMB: memory cap of each test run, with heavy.cap's
    * mechanism; null = not capped (low CPU priority only).
+   * The line for "merge-main" (src/core/mergequeue.ts): shortFirst — shortest expected locked run first (false: arrival
+   * order); aging — a merge that has waited longer than aging × the recent median locked run is no longer overtaken;
+   * watchConflicts — while waiting, check the branch against main each time main moves (or every 60 s) and leave the line on
+   * a conflict. The locked phase: lockedSlot — its tests take a reserved heavy slot outside the shared ones, at once (false:
+   * a shared slot, waited for holding the lock); lockedPriority — "normal" (default) or "low" CPU priority for its tests.
    */
-  merge: { pre: boolean; testTimeoutSec: number; heavy: boolean; memMB: number | null };
+  merge: {
+    pre: boolean;
+    testTimeoutSec: number;
+    heavy: boolean;
+    memMB: number | null;
+    shortFirst: boolean;
+    aging: number;
+    watchConflicts: boolean;
+    lockedSlot: boolean;
+    lockedPriority: "normal" | "low";
+  };
 };
 
 const clamp = (x: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, x));
@@ -129,6 +144,10 @@ export function loadConfig(cwd = process.cwd()): Config {
   const mergeMemRaw = env.VIXTAB_MERGE_MEM || mg.mem;
   const mergeMemMB = mergeMemRaw ? parseSizeMB(String(mergeMemRaw), 0) : null;
   if (mergeMemRaw && !mergeMemMB) fail(`merge.mem must be a size such as 8G or 4096M, got '${mergeMemRaw}'`, 2);
+  const aging = mg.aging ?? 2;
+  if (typeof aging !== "number" || !(aging > 0)) fail(`merge.aging must be a number above 0 (times the recent median locked run), got '${mg.aging}'`, 2);
+  const lockedPriority = mg.lockedPriority ?? "normal";
+  if (lockedPriority !== "normal" && lockedPriority !== "low") fail(`merge.lockedPriority must be normal or low, got '${lockedPriority}'`, 2);
   return {
     repo,
     configFile,
@@ -171,7 +190,17 @@ export function loadConfig(cwd = process.cwd()): Config {
       cap: cap as CapMode,
     },
     headless: { memMB: headlessMem ? parseSizeMB(String(headlessMem), 0) || null : null, max: num(env.VIXTAB_HEADLESS_MAX, hl.max ?? 2), merge: headlessMerge },
-    merge: { pre: mg.pre !== false, testTimeoutSec, heavy: mergeHeavy, memMB: mergeMemMB },
+    merge: {
+      pre: mg.pre !== false,
+      testTimeoutSec,
+      heavy: mergeHeavy,
+      memMB: mergeMemMB,
+      shortFirst: mg.shortFirst !== false,
+      aging,
+      watchConflicts: mg.watchConflicts !== false,
+      lockedSlot: mg.lockedSlot !== false,
+      lockedPriority,
+    },
   };
 }
 
