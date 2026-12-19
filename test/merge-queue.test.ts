@@ -42,9 +42,17 @@ const git = (cwd: string, ...a: string[]) => {
   return r.out;
 };
 const vt = (cwd: string, ...a: string[]) => sh([process.execPath, cli, ...a], cwd);
+/** The CLI in the background; `seen.out` is its stdout so far. */
 function vtLater(cwd: string, ...a: string[]) {
   const p = Bun.spawn([process.execPath, cli, ...a], { cwd, env, stdout: "pipe", stderr: "pipe" });
-  return Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]).then(([out, err, code]): Out => ({ code, out, err }));
+  const seen = { out: "" };
+  const out = (async () => {
+    const dec = new TextDecoder();
+    for await (const chunk of p.stdout) seen.out += dec.decode(chunk, { stream: true });
+    return (seen.out += dec.decode());
+  })();
+  const done = Promise.all([out, new Response(p.stderr).text(), p.exited]).then(([out, err, code]): Out => ({ code, out, err }));
+  return Object.assign(done, { seen });
 }
 async function until(ok: () => boolean, ms: number): Promise<boolean> {
   for (const end = Date.now() + ms; Date.now() < end; await Bun.sleep(50)) if (ok()) return true;
@@ -220,8 +228,12 @@ describe("ticket merge in a busy line", () => {
     try {
       // They enter the line one after the other (each after the previous one's pre phase), while the lock is held here.
       for (const [i, [id, , , estimate]] of tickets.entries()) {
-        runs.push(vtLater(p.P, "ticket", "merge", id, ...gateCmd(log, estimate)));
+        const run = vtLater(p.P, "ticket", "merge", id, ...gateCmd(log, estimate));
+        runs.push(run);
         expect(await until(() => p.L.waiters("merge-main").length === i + 1, 60_000)).toBe(true);
+        // A merge says its wait once it has waited 1 s: T-001 says it while still alone in line (on a fast machine the
+        // others would all be in line, and main moved, within that second).
+        if (i === 0) expect(await until(() => run.seen.out.includes("== Waiting for the merge lock"), 20_000)).toBe(true);
       }
       // main is still what their tests passed on: each expects only a push; the one whose turn saves the longest re-test first.
       const order = () =>
