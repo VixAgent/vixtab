@@ -7,9 +7,10 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { dirname, join } from "node:path";
 import { type Row, boardReadme, parseRows, setRowStatus, setTicketStatus, ticketBodyTemplate } from "./board.ts";
 import { type Config, mainRef } from "./config.ts";
-import { commitOnMain, fetchMain, locksOf } from "./mainline.ts";
-import { git, gitOk } from "./run.ts";
-import { fail, native } from "./util.ts";
+import { commitOnMain, fetchMain, locksOf } from "./maingit.ts";
+import { freeIndex } from "./gitleft.ts";
+import { git, gitOk, refOk } from "./run.ts";
+import { fail, native, tidy } from "./util.ts";
 
 export const boardDir = (c: Config) => `${c.home}/board`;
 
@@ -91,17 +92,40 @@ export function ticketFile(c: Config, id: string, W: string): string | null {
 }
 
 // ── Writing ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
-/** The user's git identity, or VixTab's own where none is set: board commits must not fail on a fresh machine. */
+// Board commits must not fail on a fresh machine: where the user has set no git identity, VixTab's own is given. Whether one is set is git's to say (its config may
+// be in several files, some under a condition), and a commit says it too: with STRICT it fails with 128 when git would have to make one up. So git is asked only after
+// that, and from then on before each commit, as long as nothing has changed (the note below): then too a commit takes 1 question, not 2 tries.
+const STRICT = ["-c", "user.useConfigOnly=true"];
+const noIdentity = (dir: string) => join(dir, ".git", "vixtab-no-identity");
+/** What identity() found missing, by board. For as long as this process lives, although the user may set one meanwhile: it only names the author of a line in a private log. */
+const identities = new Map<string, string[]>();
+/** VixTab's own identity for what the user has not set of one, as options of git; none: STRICT will do. */
 function identity(dir: string): string[] {
-  const set = (k: string) => git(dir, "config", k).out.trim() !== "";
-  return [...(set("user.name") ? [] : ["-c", "user.name=VixTab"]), ...(set("user.email") ? [] : ["-c", "user.email=vixtab@localhost"])];
+  const set = new Map(git(dir, "config", "--get-regexp", "^user\\.(name|email)$").out.split("\n").map((l) => [l.split(" ")[0], l.slice(l.indexOf(" ") + 1).trim()] as const));
+  const is = [...(set.get("user.name") ? [] : ["-c", "user.name=VixTab"]), ...(set.get("user.email") ? [] : ["-c", "user.email=vixtab@localhost"])];
+  if (!is.length) return tidy(noIdentity(dir)), STRICT;
+  identities.set(dir, is);
+  try {
+    writeFileSync(noIdentity(dir), "");
+  } catch {} // the next command finds it out again
+  return is;
 }
-/** Commit exactly `paths` (as they are on disk) in the board repository; null when they did not change. */
-function commitPaths(dir: string, message: string, paths: string[]): string | null {
-  gitOk(dir, "add", "--", ...paths);
-  if (git(dir, "diff", "--cached", "--quiet", "--", ...paths).code === 0) return null;
-  gitOk(dir, ...identity(dir), "commit", "-q", "-m", message, "--", ...paths);
-  return gitOk(dir, "rev-parse", "HEAD").trim();
+/**
+ * Commit exactly `paths` (as they are on disk) in the board repository; null when they did not change. `known`: they were there before, so git most
+ * likely has them and needs no add. What it refuses to commit goes the whole way, which says why.
+ */
+function commitPaths(dir: string, message: string, paths: string[], known = false): string | null {
+  const commit = ["commit", "-q", "-m", message, "--", ...paths];
+  let who = identities.get(dir) ?? (existsSync(noIdentity(dir)) ? identity(dir) : STRICT);
+  if (!known) gitOk(dir, "add", "--", ...paths);
+  let { code } = git(dir, ...who, ...commit);
+  if (code === 128 && who === STRICT && (who = identity(dir)) !== STRICT) ({ code } = git(dir, ...who, ...commit));
+  if (code !== 0) {
+    gitOk(dir, "add", "--", ...paths);
+    if (git(dir, "diff", "--cached", "--quiet", "--", ...paths).code === 0) return null;
+    gitOk(dir, ...who, ...commit);
+  }
+  return refOk(dir, "HEAD");
 }
 
 /**
@@ -123,14 +147,16 @@ export async function commitOnBoard(
   const release = await locksOf(c).take("board", Infinity, message.slice(0, 80));
   try {
     if (!existsSync(join(dir, ".git"))) fail(`no board: ${native(dir)} is not a git repository (run: vixtab init)`, 2);
+    await freeIndex(dir);
     // Read from disk, not from HEAD: a session's Answer that done has not committed yet is kept.
     const files = edit((p) => readBoardFile(c, p));
     if (!files || !Object.keys(files).length) return null;
+    const known = Object.keys(files).every((p) => existsSync(join(dir, p)));
     for (const [p, text] of Object.entries(files)) {
       mkdirSync(dirname(join(dir, p)), { recursive: true });
       writeFileSync(join(dir, p), text);
     }
-    return commitPaths(dir, message, Object.keys(files));
+    return commitPaths(dir, message, Object.keys(files), known);
   } finally {
     release();
   }

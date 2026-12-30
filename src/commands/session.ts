@@ -1,31 +1,36 @@
-// vixtab session open | resume | close | count | list | queue — Claude Code tabs, one fresh session per ticket; headless runs.
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+// vixtab session open | restore | resume | close | count | list | queue — Claude Code tabs, one fresh session per ticket; headless runs.
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
-import { has, parseArgs, str } from "../core/args.ts";
+import { type Options, has, parseArgs, specOf, str } from "../core/args.ts";
 import {
-  type WindowInfo, type WindowTabs, callerWindow, census, censusNow, findWindow, forgetCensus, openTicketWindow, send, windowInfo, windowTabs,
+  type Layout, type WindowInfo, type WindowTabs, callerWindow, census, censusNow, findWindow, forgetCensus, openTicketWindow, send, windowInfo, windowTabs,
   windows,
   windowsWithLabel,
 } from "../core/bridge.ts";
-import { type SessionEntry, TrustNeeded, claudeVersion, createLabeledSession, findClaudeBinary, liveSessionsUnder, registry } from "../core/claude.ts";
+import { type SessionEntry, TrustNeeded, claudeVersion, createLabeledSession, findClaudeBinary, liveSessionsUnder, registry, resumable, transcriptPath } from "../core/claude.ts";
 import { isModelName, modelArg, sessionModel } from "../core/board.ts";
-import { boardWhere, syncBoard, ticketOnBoard } from "../core/boardstore.ts";
+import { boardWhere, readBoard, syncBoard, ticketOnBoard } from "../core/boardstore.ts";
+import { type Conversation, conversationsFor, lastOpened, runningAs, usedLast } from "../core/conversations.ts";
 import {
-  type Run, type RunMeta, type RunWhy, type UsageOutcome, type UsageStop, errorTail, liveRuns, runOf, shownRuns, startRun, stopRun, supervise, waitStarted,
+  type Run, type RunMeta, type RunWhy, type UsageOutcome, type UsageStop, errorTail, liveRuns, runOf, runsOf, shownRuns, startRun, stopRun, supervise,
+  waitStarted,
 } from "../core/headless-runs.ts";
 import { type Config, isId, labelName, loadConfig, sessionLabel } from "../core/config.ts";
 import { emitEvent } from "../core/events.ts";
+import { clock, fmtDuration } from "../core/format.ts";
+import { handoverLines, readHandOver } from "../core/handover.ts";
 import { type Owner, type WaitState, gone } from "../core/locks.ts";
-import { locksOf } from "../core/mainline.ts";
-import { mergeQueueLines } from "../core/mergequeue.ts";
+import { locksOf } from "../core/maingit.ts";
+import { type Progress, errorLine, progress, progressLine, projectProgress } from "../core/progress.ts";
 import { alive } from "../core/proc.ts";
-import { measure } from "../core/resources.ts";
-import { type TabEvent, clock, fmtDuration, latestOpens, logTab, openTabByLabel, readTabLog, ticketStatus } from "../core/tabs.ts";
+import { noteMemory } from "../core/heavy.ts";
+import { measure, mostHeld } from "../core/resources.ts";
+import { type TabEvent, latestOpens, logTab, openTabByLabel, readTabLog, ticketStatus } from "../core/tabs.ts";
 import { droppedLine, importTranscript, readTranscript } from "../core/transcript.ts";
 import { usageGate, usageLimit, waitBelowLimit } from "../core/usage.ts";
 import { platform } from "../platform/index.ts";
-import { VixError, fail, fileKey, isInside, native, norm, samePath, sleep, writeAtomic } from "../core/util.ts";
+import { VixError, fail, fileKey, isInside, native, norm, sameLabel, samePath, sleep, tidy, writeAtomic } from "../core/util.ts";
 
 export const HELP = `vixtab session — fresh, labeled Claude Code tabs in VS Code, or headless runs without it (--headless)
 
@@ -62,9 +67,24 @@ export const HELP = `vixtab session — fresh, labeled Claude Code tabs in VS Co
         Exit codes: 2 bad label · 3 Claude CLI problem (3 + "trust" = folder not trusted: re-run with --trust after the
         user agrees) · 4 tab problem (4 + "reload needed" = Claude Code's tab state is broken: the user must reload the
         window) · 5 label already open, or being opened by another command (when this project's tab is found, its
-        session=… line is printed with existing=yes, so a caller that was interrupted can carry on) · 6 resource gate
+        session=… line is printed with existing=yes, so a caller that was interrupted can carry on; a tab without a process, as
+        after a restart: session restore) · 6 resource gate
         closed, every window full, or the line did not move within --wait (queue the ticket, retry later; with "usage:"
         the Claude account is at the usage limit: wait for it with vixtab usage wait)
+  session restore [<name>…] [--session UUID] [--cwd DIR] [--focus] [--no-gate] [--wait S] [--wait-gate[=S]] [--parallel N] [--timings]
+        After VS Code or the machine restarted: bring the conversations of the tickets back. VS Code shows its tabs again, but starts
+        the Claude process of a tab only when somebody looks at it: until then no message reaches the session. Without names: every
+        ticket in work (⏳ DOING, ⏳ RETURNED, ❓ ASK). For each, the conversation that was used last under its label runs again in a tab
+        of that label: a tab without a process is closed first, then the conversation opens where session open would put it, through
+        the same gates, on the model of its last answer. No model turn: no tokens. A session that runs is left alone, wherever it
+        does: its line ends with existing=yes, with the pid it has now. A ticket that was handed over needs no session.
+        The conversation that was used last is not always the one that VixTab opened: VS Code forks its tabs when it restarts, and a
+        change of the Claude account goes on in a copy. When two were used side by side VixTab cannot tell: it names them and opens
+        none. --session UUID then says which one (1 name). --cwd: the folder the tab was opened with, when not the repository.
+        Prints the session= lines of session open, for several "batch: opened=<names> running=<names> not_opened=<names>".
+        Exit codes: 1 no conversation of that label here, or one that Claude Code would not resume (the message says what helps) ·
+        5 not sure: two conversations used side by side, several tabs with the label, or a session that runs on an older conversation:
+        nothing was closed or opened · 2, 3, 4, 6, 7 as for open. A tab that was closed and did not open again: run it once more
   session open <name> [<name>…] --headless [--model M] [--max-minutes N] [--max-turns N] [--prompt TEXT] [--cwd DIR]
                [--permission-mode M] [--no-gate] [--wait S] [--wait-gate[=S]] [--parallel N] [--timings]
         No VS Code: runs claude -p --output-format stream-json --verbose in the background (a server, WSL, a container).
@@ -80,7 +100,7 @@ export const HELP = `vixtab session — fresh, labeled Claude Code tabs in VS Co
         after vixtab ticket ask, and vixtab ticket answer resumes it with the answer (see session resume).
         Each run of a name has the next number and its folder, <home>/headless/<name>/<run>/ (the last 10 are kept):
         run.json, prompt.txt, pid, session_id (from the stream's system/init line), stream.jsonl, stderr.log, exit
-        ({"code":…,"reason":"exited|max-minutes|closed|failed|usage|lost"}, written last, once everything the run started
+        ({"code":…,"reason":"exited|out-of-memory|max-minutes|closed|failed|usage|lost"}, written last, once everything the run started
         has stopped). vixtab wait <id> reports "exit <id> <code>" when the last run ends ("exit <id> <code> <how>" when
         VixTab stopped it or it failed).
         Usage limit: a run whose claude stops at the limit (the stream's result line, or stderr) waits as vixtab usage
@@ -123,9 +143,8 @@ export const HELP = `vixtab session — fresh, labeled Claude Code tabs in VS Co
                                    from its Claude processes
   session queue                    this project's openers: who checks the gate now (and what it waits for), who is in line,
                                    the tabs being opened and their step, how long recent opens took, windows not answering;
-                                   then the merge line: who holds merge-main (and for how long, what it expects), each merge
-                                   waiting in order with its expected locked run, time in line and expected wait, and the
-                                   recent locked runs' median
+                                   then the merges: what the merge worker does, the tickets handed over and those that came
+                                   back (as vixtab gate status)
   session list                     live Claude sessions of this repo (pid, name, session id, cwd), then its headless runs
                                    (pid, label, session id, state, model, start, cwd: the running ones, the last 10 ended)
   (every Claude tab of this machine by window, and the closed ones: vixtab tabs)
@@ -185,11 +204,11 @@ export function openRecords(c: Config, now = Date.now()): OpenRecord[] {
       } catch {}
       const label = f.split(".")[0];
       if (age < 600_000) out.push({ label, pid: 0, host: hostname(), started: 0, phase: "?", since: now - age, at: now - age, reserved: true });
-      else rmSync(join(d, f), { force: true });
+      else tidy(join(d, f));
       continue;
     }
     if (r.done ? now - r.done < RESERVE_MS : !gone(ownerOf(r))) out.push(r);
-    else if (!r.done || now - r.done > 600_000) rmSync(join(d, f), { force: true });
+    else if (!r.done || now - r.done > 600_000) tidy(join(d, f));
   }
   return out;
 }
@@ -225,7 +244,7 @@ class OpenTrack {
     this.write();
   }
   drop() {
-    rmSync(this.file, { force: true });
+    tidy(this.file);
   }
 }
 export async function gate(c: Config) {
@@ -240,6 +259,8 @@ export async function gate(c: Config) {
     measure({ minFreeMB: c.sessions.minFreeRamMB, maxRam: c.sessions.maxRam, maxSwapMB: c.sessions.maxSwapMB, maxCommit: c.sessions.maxCommit, maxCpu: c.sessions.maxCpu }, reserved),
     usageGate(),
   ]);
+  noteMemory();
+  if (g.memory) g.missing[g.missing.length - 1] += mostHeld(g.memory);
   if (c.sessions.max > 0 && n + flying >= c.sessions.max) g.missing.unshift(`sessions ${n}${flying ? ` + ${flying} opening` : ""} ≥ max ${c.sessions.max}`);
   g.missing.push(...u.missing);
   return { ...g, line: `sessions=${n}${flying ? `+${flying}` : ""}${c.sessions.max > 0 ? "/" + c.sessions.max : ""} ${g.line} ${u.line}` };
@@ -270,7 +291,7 @@ export type WindowIO = {
 };
 /** Opens of this project in flight towards `win` (session created or tab opening) whose tab the window does not count yet. */
 export function pendingIn(c: Config, win: number, labels: string[], records = openRecords(c)): number {
-  return records.filter((r) => !r.done && r.window === win && ["create", "open", "cli"].includes(r.phase) && !labels.includes(r.label)).length;
+  return records.filter((r) => !r.done && r.window === win && ["create", "open", "cli"].includes(r.phase) && !labels.some((l) => sameLabel(l, r.label))).length;
 }
 const bridgeIO: WindowIO = {
   base: (cwd) => {
@@ -284,6 +305,9 @@ const bridgeIO: WindowIO = {
   pending: (c, win) => pendingIn(c, win, censusNow().get(win)?.labels ?? []),
   recount: forgetCensus,
 };
+
+/** The windows as they are once `win` has closed 1 tab. */
+export const without = (io: WindowIO, win: number): WindowIO => ({ ...io, pending: (c, w) => (io.pending?.(c, w) ?? 0) - (w === win ? 1 : 0) });
 
 /**
  * Window for a new tab. Every window's Claude tabs are counted now, when the tab is about to open (tickets end, the user opens
@@ -373,6 +397,8 @@ export type OpenOptions = {
    * no CLI bootstrap, no model turn. `model`: the one it resumes on (that of its last answer), for the session= line.
    */
   session?: { id: string; model: string | null };
+  /** `session` is a conversation that had this label before (session restore): a tab of the label that has no process is closed right before it opens. */
+  restore?: boolean;
   /** Only a window that shows cwd (see chooseWindow's projectOnly): a tab for another project than the caller's window's. */
   projectWindow?: boolean;
 };
@@ -380,14 +406,36 @@ export type OpenOptions = {
 /** What opening a tab talks to: VS Code windows, the Claude CLI, the machine. Fakes in the tests. */
 export type OpenDeps = {
   holders: (label: string) => Promise<number[]>;
-  choose: (c: Config, cwd: string, here: boolean, projectOnly?: boolean) => Promise<Target>;
+  /** leaving: a window that closes 1 of its tabs before the new one opens. */
+  choose: (c: Config, cwd: string, here: boolean, projectOnly?: boolean, leaving?: number) => Promise<Target>;
   create: typeof createLabeledSession;
   send: (action: string, args: Record<string, unknown>, timeoutMs: number, win: number) => Promise<any>;
   registry: () => SessionEntry[];
   gate: (c: Config) => Promise<{ line: string; missing: string[] }>;
   log: (e: TabEvent) => void;
+  /** Does this process run in that window (extension host pid)? */
+  inWindow: (pid: number, win: number) => boolean;
+  /** How long a tab may take to start its CLI, ms (default CLI_WAIT_MS). */
+  cliWaitMs?: number;
+  /** The tab history, and whether a window is one of this project (default: the real ones). */
+  history?: () => TabEvent[];
+  ofProject?: (c: Config, win: number, cwd?: string) => boolean;
 };
-export const realDeps: OpenDeps = { holders: windowsWithLabel, choose: (c, cwd, here, projectOnly) => chooseWindow(c, cwd, here, bridgeIO, projectOnly), create: createLabeledSession, send, registry, gate, log: (e) => logTab(e) };
+/** A busy machine can take well over 20 s before a tab has started its CLI. */
+const CLI_WAIT_MS = 45_000;
+export const realDeps: OpenDeps = { holders: windowsWithLabel, choose: (c, cwd, here, projectOnly, leaving) => chooseWindow(c, cwd, here, leaving ? without(bridgeIO, leaving) : bridgeIO, projectOnly), create: createLabeledSession, send, registry, gate, log: (e) => logTab(e), inWindow: (pid, win) => platform.ancestorPids(pid).includes(win) };
+
+/** What Claude Code calls a tab with an empty conversation, also one that it opened because it would not resume the session it was given. */
+const EMPTY_TAB = "Claude Code";
+/**
+ * Is the tab that was opened as `label` in `column` now the empty conversation there? `was`: the window's tabs right after it opened, `now`: those of now. Only
+ * when no tab has the label any more, and its column shows 1 empty conversation where there was none.
+ */
+export function cameUpEmpty(was: Layout | undefined, now: Layout | undefined, column: number, label: string): boolean {
+  const labeled = (l: Layout) => l.some((g) => g.tabs.some((t) => t.claude && sameLabel(t.label, label)));
+  const empty = (l: Layout) => l.flatMap((g) => (g.column === column ? g.tabs : [])).filter((t) => t.claude && t.label === EMPTY_TAB).length;
+  return !!was && !!now && labeled(was) && !labeled(now) && empty(was) === 0 && empty(now) === 1;
+}
 
 /** The session= line, from the tab's registry entry. */
 function sessionLine(e: SessionEntry, label: string, win: number, model: string | null, stacked = false): string {
@@ -395,17 +443,24 @@ function sessionLine(e: SessionEntry, label: string, win: number, model: string 
   // auto-generated name. Print the one that should work as name=, and both for the fallback.
   const v = claudeVersion();
   const byLabel = !v || v[0] > 2 || (v[0] === 2 && (v[1] > 1 || v[2] >= 300));
-  return `session=${e.sessionId} name=${byLabel ? label : (e.name ?? label)} pid=${e.pid} label=${label} auto_name=${e.name ?? ""} window=${win}${windowInfo(win)?.kind === "tickets" ? " (ticket window)" : ""}${stacked ? " stacked" : ""} model=${model ?? "default"}`;
+  // A fork goes by its own title: "VE-T-001 (fork)".
+  return `session=${e.sessionId} name=${byLabel && !sameLabel(e.name, label) ? label : (e.name ?? label)} pid=${e.pid} label=${label} auto_name=${e.name ?? ""} window=${win}${windowInfo(win)?.kind === "tickets" ? " (ticket window)" : ""}${stacked ? " stacked" : ""} model=${model ?? "default"}`;
 }
 
-/** This project's tab that already has the label: its session= line, so a caller whose open was interrupted can carry on. */
-function existingLine(c: Config, label: string, holders: number[], d: OpenDeps): string | null {
-  const opened = openTabByLabel(readTabLog(), label);
-  const own = holders.filter((w) => ofProject(c, w, opened?.cwd));
-  if (own.length !== 1) return null;
-  const live = d.registry().filter((x) => x.entrypoint === "claude-vscode" && alive(x.pid));
-  const e = (opened && live.find((x) => x.sessionId === opened.sessionId)) || live.find((x) => x.name === label && (!x.cwd || isInside(x.cwd, c.repo) || (!!opened && samePath(x.cwd, opened.cwd))));
-  return e ? `${sessionLine(e, label, own[0], opened?.sessionId === e.sessionId ? opened.model : null)} existing=yes` : null;
+const historyOf = (d: OpenDeps) => (d.history ?? readTabLog)();
+const isOurs = (c: Config, d: OpenDeps, win: number, cwd?: string) => (d.ofProject ?? ofProject)(c, win, cwd);
+
+/**
+ * This project's tab that already has the label: its session= line, so a caller whose open was interrupted can carry on. `dead`: the tab is there, but
+ * no process of Claude Code runs under its label.
+ */
+function existing(c: Config, label: string, holders: number[], d: OpenDeps): { line: string | null; dead: boolean } {
+  const log = historyOf(d), opened = openTabByLabel(log, label) ?? lastOpened(c, label, log); // a tab without a process is logged as gone
+  const own = holders.filter((w) => isOurs(c, d, w, opened?.cwd));
+  const live = runningAs(c, label, d.registry(), opened ? [opened.sessionId] : [], opened?.cwd);
+  const tabs = live.filter((x) => x.entrypoint === "claude-vscode"), e = tabs.find((x) => x.sessionId === opened?.sessionId) ?? tabs[0];
+  if (!e || own.length !== 1) return { line: null, dead: !live.length && own.length > 0 && own.length === holders.length };
+  return { line: `${sessionLine(e, label, own[0], opened?.sessionId === e.sessionId ? opened.model : null)} existing=yes`, dead: false };
 }
 
 const secs = (ms: number) => (ms < 10_000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms / 1000)}s`);
@@ -447,6 +502,7 @@ async function passGate(c: Config, label: string, track: OpenTrack, o: OpenOptio
     fail(`NOT OPENED: ${label}: ${(e as Error).message} — waited ${Math.round(o.waitMs / 1000)} s in line (--wait); vixtab session queue shows the line`, 6);
   }
   lap("queue");
+  let p: Progress | null = null;
   try {
     track.set("gate");
     const until = Date.now() + o.gateWaitMs;
@@ -459,11 +515,18 @@ async function passGate(c: Config, label: string, track: OpenTrack, o: OpenOptio
       if (Date.now() >= until || g.missing.some((m) => m.startsWith("usage:"))) fail(`NOT OPENED: ${g.line} — ${now}`, 6);
       L.setStatus("session-open", `${label} waits for the resource gate: ${now}`);
       if (now !== why) o.say(`  … ${label}: resource gate closed (${now}) — waiting up to ${Math.round((until - Date.now()) / 1000)} s more (--wait-gate)`);
+      // Only a gate that is closed gets a progress record (most opens pass at once).
+      if (!p) (p = progress(c, { kind: "session", label, note: `session open --wait-gate, up to ${Math.round(o.gateWaitMs / 1000)} s`, print: o.say })).phase("wait-gate", { detail: now, quiet: true });
+      else p.detail(now);
       why = now;
       await sleep(Math.max(0, Math.min(o.gatePollMs ?? GATE_POLL_MS, until - Date.now())));
     }
     track.reserve();
+  } catch (e) {
+    p?.end(e instanceof VixError && e.code === 6 ? "timeout" : "fail", errorLine(e));
+    throw e;
   } finally {
+    p?.end();
     release();
   }
 }
@@ -505,11 +568,15 @@ export async function openOne(c: Config, rawName: string, o: OpenOptions, d: Ope
     // Labels must be unique across every window: close finds the tab by label, SendMessage the session by name. The census
     // knows the labels of every window's tabs without asking it.
     const holders = await d.holders(label);
-    if (holders.length) {
-      const line = existingLine(c, label, holders, d);
+    const elsewhere = holders.some((w) => !isOurs(c, d, w, o.restore ? cwd : undefined)) ? ` in another project: give one of them its own "sessionPrefix" in vixtab.config.json` : "";
+    if (holders.length && (!o.restore || elsewhere)) {
+      const { line, dead } = existing(c, label, holders, d);
       if (line) console.log(line);
-      fail(`a Claude tab labeled "${label}" is already open (window ${holders.join(", ")})${holders.some((w) => !ofProject(c, w)) ? ` in another project: give one of them its own "sessionPrefix" in vixtab.config.json` : ""}`, 5);
+      const why = elsewhere || (dead ? `, but no Claude process runs for it (after a restart VS Code starts one only when the tab is looked at): vixtab session restore ${name} brings its conversation back` : "");
+      fail(`a Claude tab labeled "${label}" is already open (window ${holders.join(", ")})${why}`, 5);
     }
+    const tooMany = (where: string) => fail(`NOT RESTORED: several tabs are labeled "${label}" (${where}), and VixTab cannot tell which one is to go: close those that you do not need by hand, then run it again`, 5);
+    if (holders.length > 1) tooMany(`windows ${holders.join(", ")}`);
     lap("check");
     if (o.gate) await passGate(c, label, track, o, lap, d.gate);
     else track.reserve();
@@ -521,8 +588,20 @@ export async function openOne(c: Config, rawName: string, o: OpenOptions, d: Ope
       return info;
     };
     track.set("window");
-    let target = await d.choose(c, cwd, o.here, o.projectWindow);
+    let target = await d.choose(c, cwd, o.here, o.projectWindow, holders[0]);
     const info = ownFolder(target.win);
+    if (o.restore) {
+      // The gate may have taken its time. The tab has no process, and nothing that is lost with it: only now, with a place for the new one, it goes.
+      const [now] = runningAs(c, label, d.registry(), [o.session!.id], cwd);
+      if (now) fail(`NOT RESTORED: a session of "${label}" has started meanwhile (session=${now.sessionId} pid=${now.pid}): it is left alone`, 5);
+      if (holders.length) {
+        const was = openTabByLabel(historyOf(d), label), status = was && ticketStatus(was.cwd, label);
+        const r = await d.send("close", { label }, 240_000, holders[0]);
+        if (!r.closed && r.matches) tooMany(`${r.matches} in window ${holders[0]}`); // 0: somebody has closed it
+        // A ticket window that lost its last tab closes itself after some seconds, unless a tab opens in it: nothing slow from here on.
+        if (was) d.log({ ev: "close", at: Date.now(), label, sessionId: was.sessionId, status });
+      }
+    }
     lap("window");
     track.set("create", target.win);
     let id: string;
@@ -540,6 +619,7 @@ export async function openOne(c: Config, rawName: string, o: OpenOptions, d: Ope
     // The window counts its Claude tabs once more right before opening, in its queue of tab actions: creating the session
     // took seconds, and other openers may have filled it meanwhile. Full ⇒ choose again (extensions up to 0.8.0 ignore max).
     track.set("open", target.win);
+    const ranBefore = new Set(d.registry().map((x) => x.pid));
     let opened: any;
     for (let tries = 1; ; tries++) {
       opened = await d.send("open", { session: id, label, prompt: o.prompt, focus: o.focus, here: o.here, stack: target.stack, max: target.max }, 240_000, target.win);
@@ -553,30 +633,86 @@ export async function openOne(c: Config, rawName: string, o: OpenOptions, d: Ope
       track.set("open", target.win);
     }
     if (opened.labeled === false) fail(`session=${id}: Claude Code kept opening an empty tab instead of the session (3 attempts) — the window may be overloaded; retry later`, 4);
-    // A busy machine can take well over 20 s before the tab has started its CLI.
     track.set("cli", target.win);
-    let entry: SessionEntry | null = null;
-    for (let i = 0; i < 90 && !entry; i++, await sleep(500)) entry = d.registry().find((x) => x.sessionId === id && x.entrypoint === "claude-vscode" && alive(x.pid)) ?? null;
+    let entry: SessionEntry | null = null, emptyStarted = false;
+    const waitMs = d.cliWaitMs ?? CLI_WAIT_MS, where = `window ${target.win}, column ${opened.column}`;
+    for (const end = Date.now() + waitMs; Date.now() < end; await sleep(500)) {
+      const tabs = d.registry().filter((x) => x.entrypoint === "claude-vscode" && alive(x.pid));
+      entry = tabs.find((x) => x.sessionId === id) ?? null;
+      if (entry) break;
+      // A tab that Claude Code opened on an empty conversation instead (its log says why: "Resume precheck") never comes to this session. It is known by
+      // its window, its column and its start: a CLI started there since, on a session without a message.
+      emptyStarted = tabs.some((x) => {
+        if (ranBefore.has(x.pid)) return false;
+        if (!resumable(transcriptPath(x.cwd, x.sessionId))) return d.inWindow(x.pid, target.win);
+        ranBefore.add(x.pid); // a conversation of its own: another tab's
+        return false;
+      });
+      if (!emptyStarted) continue;
+      const now = await d.send("layout", {}, 60_000, target.win).catch(() => null);
+      if (!cameUpEmpty(opened.layout, now?.layout, opened.column, label)) continue;
+      const r = await d.send("close", { label: EMPTY_TAB, column: opened.column }, 240_000, target.win).catch(() => null);
+      if (!r?.closed) track.done(target.win); // it is still there: keep its RAM reserved
+      const done = r?.closed ? "VixTab closed that tab: try again" : `VixTab could not close that tab, "${EMPTY_TAB}": close it by hand, then try again`;
+      fail(`session=${id}: Claude Code opened an empty conversation in the tab (${where}) instead of the session. ${done}. If it happens every time, this version of Claude Code asks more of a session than VixTab knows: update VixTab`, 4);
+    }
     if (!entry) {
       track.done(target.win); // the tab may still start its CLI: keep its RAM reserved
-      fail(`session=${id}: the tab (window ${target.win}, column ${opened.column}) did not start its Claude process within 45 s`, 4);
+      const seen = emptyStarted ? `. An empty conversation started in that window meanwhile, but VixTab cannot be sure that it is this tab: if a tab "${EMPTY_TAB}" in column ${opened.column} is not yours, close it by hand` : "";
+      fail(`session=${id}: the tab (${where}) did not start its Claude process within ${Math.round(waitMs / 1000)} s${seen}`, 4);
     }
     lap("cli");
     ms.total = Date.now() - t0;
     track.done(target.win);
     ok = true;
     d.log({ ev: "open", at: Date.now(), label, sessionId: entry.sessionId, pid: entry.pid, cwd, window: target.win, model: model ?? null, ms });
-    emitEvent(c, "session_started", name, { session_id: entry.sessionId, model: model ?? "default", mode: "tab", label, pid: entry.pid, window: target.win });
+    emitEvent(c, "session_started", name, { session_id: entry.sessionId, model: model ?? "default", mode: "tab", label, pid: entry.pid, window: target.win, ...(o.restore ? { resumed: "restore" } : {}) });
     const out = [sessionLine(entry, label, target.win, model ?? null, target.stack)];
     if (target.note) out.push(target.note);
     if (o.timings) out.push(`timings ${label}: ${STEPS.filter((k) => ms[k] !== undefined).map((k) => `${k}=${secs(ms[k])}`).join(" ")} total=${secs(ms.total)}`);
-    const dup = d.registry().filter((x) => (x.name === label || x.name === entry!.name) && x.pid !== entry!.pid && alive(x.pid)).length;
+    const dup = d.registry().filter((x) => (sameLabel(x.name, label) || x.name === entry!.name) && x.pid !== entry!.pid && alive(x.pid)).length;
     if (dup) out.push(`WARNING: another live session is also named ${label}/${entry.name}; use the [ref] shown by ListAgents`);
     return out;
   } finally {
     if (!ok && track.r.phase !== "done") track.drop();
     claim();
   }
+}
+
+// ── Bringing back ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+const said = (x: Conversation) => `session=${x.id} (last message ${clock(x.used)}${x.title.endsWith(" (fork)") ? `, "${x.title}"` : ""})`;
+
+/**
+ * Run the conversation that was used last under the label of `rawName` again, in a tab with that label; returns the lines to print. A session that runs is
+ * left alone (its line ends with existing=yes). `wanted`: the conversation to take when the files do not tell which one was used last.
+ */
+export async function restoreOne(c: Config, rawName: string, o: OpenOptions, d: OpenDeps = realDeps, wanted?: string): Promise<string[]> {
+  const name = labelName(c, rawName), run = runOf(c, name);
+  if (run?.alive) return [`${headlessLine(run, name)} existing=yes`];
+  const { label, opened, cwd, all } = conversationsFor(c, name, historyOf(d), samePath(o.cwd, c.repo) ? undefined : o.cwd);
+  const last = usedLast(all), again = `vixtab session restore ${name}`;
+  const live = runningAs(c, label, d.registry(), all.map((x) => x.id), cwd), holders = await d.holders(label);
+  if (live.length) {
+    const wins = holders.length === 1 ? holders : windows().map((w) => w.pid);
+    const lines = live.map((e) => `${sessionLine(e, label, wins.find((w) => holders.length === 1 || d.inWindow(e.pid, w)) ?? 0, all.find((x) => x.id === e.sessionId)?.model ?? null)} existing=yes`);
+    // A fork that has not written its transcript yet is no older one.
+    if (last.length !== 1 || live.some((e) => e.sessionId === last[0].id || !existsSync(transcriptPath(e.cwd, e.sessionId)))) return lines;
+    console.log(lines.join("\n"));
+    fail(`NOT RESTORED: "${label}" runs on an older conversation (session=${live[0].sessionId}); the one that was used last is ${said(last[0])}. Close the older one (vixtab session close ${name} ${live[0].pid}), then ${again}`, 5);
+  }
+  const anew = `${holders.length ? `vixtab session close ${name}, then ` : ""}vixtab session open ${name}${isId(c, name) ? `, and tell it: Continue ticket ${name} with the vixtab-ticket skill (claim with --takeover)` : ""}`;
+  if (!last.length) fail(`NOT RESTORED: ${all.length ? `Claude Code would not resume the conversation of "${label}" (session=${all[0].id}): it holds no message, and its tab would show an empty one` : `no conversation is labeled "${label}" on this machine`}. What helps: ${anew}`, 1);
+  const take = wanted ? (last.find((x) => x.id === wanted) ?? all.find((x) => x.id === wanted && x.talks) ?? fail(`--session ${wanted}: no conversation with messages is labeled "${label}" under that id`, 2)) : last[0];
+  if (!wanted && last.length > 1)
+    fail(`NOT RESTORED: ${last.length} conversations of "${label}" were used side by side, and VixTab cannot tell which one the ticket went on in: ${last.sort((a, b) => b.used - a.used).map(said).join(" · ")}. Say which one: ${again} --session <id>`, 5);
+  if (runsOf(c, name).some((r) => (r.sessionId ?? r.meta.sessionId) === take.id)) fail(`NOT RESTORED: the last session of ${name} ran headless: vixtab session resume ${name}`, 1);
+  return openOne(c, name, { ...o, cwd, session: { id: take.id, model: take.model ?? opened?.model ?? null }, restore: true }, d);
+}
+
+/** The tickets whose session is needed: those in work or with a question, and those that came back; the merge worker needs none for one handed over. */
+export function inWork(c: Config): string[] {
+  syncBoard(c);
+  return readBoard(c).rows.filter((r) => /^(⏳|❓)/.test(r.status) && !readHandOver(c, r.id)).map((r) => r.id);
 }
 
 /// ── Headless runs ──────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -618,6 +754,8 @@ export function resumePrompt(c: Config, name: string, why: ResumeWhy, x: { answe
       return `The answer to your question${x.question ? ` #${x.question}` : ""} on ticket ${name} (vixtab ticket answer):\n\n${x.answer ?? ""}\n\nContinue the ticket with the vixtab-ticket skill.\n`;
     case "takeover":
       return `The claim of ticket ${name} was taken over for you (vixtab ticket claim --takeover): do not claim it again. Continue the ticket with the vixtab-ticket skill where you stopped, in its worktree${x.worktree ? ` ${x.worktree}` : ""} (run source .vixtab.env there again: its port may have changed).${questions}\n`;
+    case "returned":
+      return `Ticket ${name}, which you handed over, came back from the merge worker; nothing of it is on main:\n\n${x.answer ?? ""}\n\nFix it in its worktree${x.worktree ? ` ${x.worktree}` : ""} with the vixtab-ticket skill, then hand it over again.\n`;
     case "usage":
       return `You stopped at the Claude usage limit; it has reset now. Continue where you stopped${ticket ? `, on ticket ${name} with the vixtab-ticket skill` : ""}.${questions}\n`;
     default:
@@ -706,7 +844,7 @@ export async function openHeadless(c: Config, rawName: string, o: OpenOptions, d
     const meta: RunMeta = {
       // Claude Code keeps a session under the folder it ran in: a resume must run there too.
       name, label, cwd: was?.cwd ?? o.cwd, model: model ?? null, at: Date.now(), host: hostname(), maxMinutes: maxMinutes ?? null, maxTurns: maxTurns ?? null, sessionId,
-      argv: capped ?? argv, memMB, events: { home: c.home, locks: c.locks },
+      argv: capped?.argv ?? argv, memMB, cap: capped?.cap, events: { home: c.home, locks: c.locks },
       why: resume?.why ?? "open", resumes: resume ? sessionId : null,
       // Counts the resumes after the usage limit in a row: any other resume starts again from 0.
       usageResumes: resume?.why === "usage" ? (was?.usageResumes ?? 0) + 1 : 0,
@@ -758,7 +896,7 @@ export const resumeOptions = (c: Config, o: Partial<OpenOptions> = {}): OpenOpti
 export function lastSessionHeadless(c: Config, name: string, events = readTabLog()): Run | null {
   const r = runOf(c, name);
   if (!r) return null;
-  const tab = [...latestOpens(events).values()].some((o) => o.label === r.meta.label && o.at > r.meta.at);
+  const tab = [...latestOpens(events).values()].some((o) => sameLabel(o.label, r.meta.label) && o.at > r.meta.at);
   return tab ? null : r;
 }
 
@@ -783,15 +921,16 @@ const stopsBatch = (e: VixError) => e.code === 3 || e.code === 6 || e.code === 7
 
 /** Open several tabs, up to `parallel` at a time. */
 export async function openMany(c: Config, names: string[], o: OpenOptions, parallel: number, open = openOne): Promise<number> {
-  const result: ("opened" | "failed" | "skipped")[] = names.map(() => "skipped");
+  const result: ("opened" | "running" | "failed" | "skipped")[] = names.map(() => "skipped");
   const codes: number[] = names.map(() => 0);
   let next = 0, stopped: string | null = null;
   const worker = async () => {
     while (next < names.length && !stopped) {
       const i = next++;
       try {
-        console.log((await open(c, names[i], o)).join("\n"));
-        result[i] = "opened";
+        const lines = await open(c, names[i], o);
+        console.log(lines.join("\n"));
+        result[i] = lines[0]?.endsWith(" existing=yes") ? "running" : "opened";
       } catch (e) {
         const err = e instanceof VixError ? e : new VixError(e instanceof Error ? (e.stack ?? e.message) : String(e), 1);
         console.error(`${names[i]} (exit ${err.code}): ${err.message}`);
@@ -802,8 +941,8 @@ export async function openMany(c: Config, names: string[], o: OpenOptions, paral
   };
   await Promise.all(Array.from({ length: Math.max(1, Math.min(parallel, names.length)) }, worker));
   const pick = (s: string) => names.filter((_, i) => result[i] === s).join(",");
-  const skipped = pick("skipped");
-  console.log(`batch: opened=${pick("opened")} not_opened=${names.filter((_, i) => result[i] !== "opened").join(",")}${skipped ? ` (not tried after ${stopped}: ${skipped})` : ""}`);
+  const skipped = pick("skipped"), left = pick("running");
+  console.log(`batch: opened=${pick("opened")}${left && ` running=${left}`} not_opened=${names.filter((_, i) => !["opened", "running"].includes(result[i])).join(",")}${skipped ? ` (not tried after ${stopped}: ${skipped})` : ""}`);
   return stopped ? codes[names.indexOf(stopped)] : (codes.find((x) => x !== 0) ?? 0);
 }
 
@@ -811,9 +950,9 @@ export async function openMany(c: Config, names: string[], o: OpenOptions, paral
 export const joinOptional = (argv: string[]) => argv.flatMap((x, i) => (x === "--wait-gate" && /^\d+$/.test(argv[i + 1] ?? "") ? [`--wait-gate=${argv[i + 1]}`] : i > 0 && argv[i - 1] === "--wait-gate" && /^\d+$/.test(x) ? [] : [x]));
 /** --max-minutes / --max-turns: a number > 0 (a whole one with `whole`), or undefined when the flag is absent. */
 function positive(a: ReturnType<typeof parseArgs>, k: string, whole: boolean): number | undefined {
-  if (!has(a, k)) return undefined;
   const v = str(a, k), n = Number(v);
-  if (v === undefined || !(n > 0) || (whole && !Number.isInteger(n))) fail(`--${k}: ${whole ? "a whole number" : "a number"} > 0, not "${v ?? ""}"`, 2);
+  if (v === undefined) return undefined;
+  if (!(n > 0) || (whole && !Number.isInteger(n))) fail(`--${k}: ${whole ? "a whole number" : "a number"} > 0, not "${v}"`, 2);
   return n;
 }
 const seconds = (v: string | undefined, dflt: number, what: string) => {
@@ -822,7 +961,12 @@ const seconds = (v: string | undefined, dflt: number, what: string) => {
   return Number(v) * 1000;
 };
 
-/** The options of session open and session resume, from their flags. */
+/** --parallel: how many tabs open at a time. */
+function parallelOf(a: ReturnType<typeof parseArgs>): number {
+  const n = Number(str(a, "parallel") ?? 3);
+  return Number.isInteger(n) && n >= 1 ? n : fail("--parallel: a whole number ≥ 1", 2);
+}
+/** The options of session open, restore and resume, from their flags. */
 function openOptions(c: Config, a: ReturnType<typeof parseArgs>, cwd: string): OpenOptions {
   const wg = a.flags["wait-gate"];
   return {
@@ -831,11 +975,11 @@ function openOptions(c: Config, a: ReturnType<typeof parseArgs>, cwd: string): O
     gateWaitMs: wg === undefined ? 0 : wg === true ? 900_000 : seconds(wg, 0, "--wait-gate"), timings: has(a, "timings"),
     say: (l) => console.error(l),
     maxMinutes: positive(a, "max-minutes", false), maxTurns: positive(a, "max-turns", true),
-    permissionMode: has(a, "permission-mode") ? (str(a, "permission-mode") ?? fail("--permission-mode: a mode (default, acceptEdits, plan, bypassPermissions…)", 2)) : undefined,
+    permissionMode: str(a, "permission-mode"),
   };
 }
 
-function queueReport(c: Config): string[] {
+async function queueReport(c: Config): Promise<string[]> {
   const L = locksOf(c), now = Date.now(), out: string[] = [];
   const o = L.owner("session-open"), st = L.status("session-open");
   out.push(`session-open lock: ${o && !gone(o) ? `pid ${o.pid} ${o.note}, for ${fmtDuration(now - Date.parse(o.at))}${st ? ` — ${st}` : " — checking the resource gate"}` : "free"}`);
@@ -851,13 +995,25 @@ function queueReport(c: Config): string[] {
   const ws = windows(), cs = census(ws, now);
   const mute = ws.filter((w) => cs.get(w.pid)?.answers === false);
   if (mute.length) out.push(`windows not answering (no new tab goes there): ${mute.map((w) => `${w.pid} (${w.folders.map(native).join(", ")})`).join(" · ")}`);
-  out.push(...mergeQueueLines(c, now));
+  out.push(...projectProgress(c).filter((r) => r.kind === "merge").map((r) => progressLine(r, now)), ...handoverLines(c, now));
   return out;
 }
 
+export const OPTIONS: Options = {
+  open: "--cwd <folder> --prompt <text> --model <m> --focus --here --trust --no-gate --wait <s> --wait-gate[=<s>] --parallel <n> --timings --headless [--max-minutes <n> --max-turns <n> --permission-mode <m>]",
+  restore: "--session <uuid> --cwd <folder> --focus --no-gate --wait <s> --wait-gate[=<s>] --parallel <n> --timings",
+  resume: "--cwd <folder> --prompt <text> --model <m> --max-minutes <n> --max-turns <n> --permission-mode <m> --no-gate --wait <s> --wait-gate[=<s>] --timings",
+  import: "--cwd <folder> --label <label> --id <uuid>",
+  close: "(--cwd <folder>)",
+  count: "",
+  queue: "",
+  list: "",
+  _run: "",
+};
+
 export async function session(argv: string[]): Promise<void> {
   const [action, ...rest] = argv;
-  const a = parseArgs(joinOptional(rest), ["cwd", "prompt", "model", "wait", "parallel", "max-minutes", "max-turns", "permission-mode", "label", "id"]);
+  const a = parseArgs(joinOptional(rest), specOf(argv, OPTIONS));
   switch (action) {
     case "_run": // the supervisor of a headless run (started by session open --headless)
       process.exitCode = await supervise(a._[0] ?? fail("usage: vixtab session _run <run folder>", 2), { onUsage: resumeAfterUsage });
@@ -888,7 +1044,7 @@ export async function session(argv: string[]): Promise<void> {
       return;
     }
     case "queue": {
-      for (const l of queueReport(loadConfig())) console.log(l);
+      for (const l of await queueReport(loadConfig())) console.log(l);
       return;
     }
     case "resume": {
@@ -918,17 +1074,25 @@ export async function session(argv: string[]): Promise<void> {
       const cwd = norm(str(a, "cwd") ?? c.repo);
       if (!existsSync(cwd)) fail(`no such folder: ${cwd}`, 2);
       const headless = has(a, "headless");
-      const extra = ["max-minutes", "max-turns", "permission-mode"].filter((k) => has(a, k));
-      if (!headless && extra.length) fail(`--${extra[0]} goes with --headless`, 2);
       const o = openOptions(c, a, cwd);
       const open = headless ? (cc: Config, n: string, oo: OpenOptions) => openHeadless(cc, n, oo) : openOne;
       if (a._.length === 1) {
         for (const l of await open(c, a._[0], o)) console.log(l);
         return;
       }
-      const parallel = Number(str(a, "parallel") ?? 3);
-      if (!Number.isInteger(parallel) || parallel < 1) fail("--parallel: a whole number ≥ 1", 2);
-      process.exitCode = await openMany(c, a._, o, parallel, open);
+      process.exitCode = await openMany(c, a._, o, parallelOf(a), open);
+      return;
+    }
+    case "restore": {
+      const c = loadConfig(), o = openOptions(c, a, norm(str(a, "cwd") ?? c.repo)), id = str(a, "session");
+      const names = a._.length ? [...new Set(a._.map((n) => labelName(c, n)))] : inWork(c);
+      if (id && a._.length !== 1) fail("--session goes with 1 name", 2);
+      if (!names.length) return void console.log("Nothing to restore: no ticket is in work.");
+      if (a._.length === 1) {
+        for (const l of await restoreOne(c, names[0], o, realDeps, id)) console.log(l);
+        return;
+      }
+      process.exitCode = await openMany(c, names, o, parallelOf(a), (cc, n, oo) => restoreOne(cc, n, oo));
       return;
     }
     case "close": {

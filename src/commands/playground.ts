@@ -14,14 +14,15 @@ import T2 from "../../playground/tickets/T-002.md" with { type: "text" };
 import T3 from "../../playground/tickets/T-003.md" with { type: "text" };
 import T4 from "../../playground/tickets/T-004.md" with { type: "text" };
 import T5 from "../../playground/tickets/T-005.md" with { type: "text" };
-import { has, parseArgs, str } from "../core/args.ts";
+import { type Options, has, parseArgs, specOf, str } from "../core/args.ts";
 import { waitForWindow, windows } from "../core/bridge.ts";
 import { addRow, boardReadme, renderTicket } from "../core/board.ts";
 import { boardDir, createBoard } from "../core/boardstore.ts";
 import { loadConfig } from "../core/config.ts";
+import { spawnOwn, which } from "../core/program.ts";
 import { git, gitBash, gitOk, run } from "../core/run.ts";
 import { selfArgv, selfLine } from "../core/self.ts";
-import { HOME, IS_WIN, fail, native, norm, parseSizeMB, samePath, sleep } from "../core/util.ts";
+import { HOME, IS_WIN, fail, native, norm, parseSizeMB, samePath, sleep, tidy } from "../core/util.ts";
 import { platform } from "../platform/index.ts";
 import { ensureSkillsFor } from "../core/skills.ts";
 import { BIN_DIR } from "./setup.ts";
@@ -31,7 +32,7 @@ export const HELP = `vixtab playground — try VixTab safely
   playground create [<dir>]      sandbox in <dir> (default ~/vixtab-playground): origin.git, project/, and the
                                  project's private board with 5 tickets in project.vixtab/board
   playground demo board [--dir D] [--keep]
-                                 scripted run, no Claude, no tokens: parallel claims, merge queue, red tests blocked,
+                                 scripted run, no Claude, no tokens: parallel claims, merges, red tests blocked,
                                  rebase and question events, done stops processes, abandoned lock taken over
   playground demo tabs [--dir D] [--trust]
                                  opens 3 labeled Claude tabs to the right, evens them, closes them (no tokens)
@@ -143,7 +144,7 @@ function vt(args: string[], cwd: string, env: Record<string, string> = {}): Out 
   return { code: r.code, out: (r.out + r.err).trim() };
 }
 async function vtAsync(args: string[], cwd: string, env: Record<string, string> = {}): Promise<Out> {
-  const p = Bun.spawn([...self, ...args], { cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", env: { ...process.env, ...env } });
+  const p = spawnOwn([...self, ...args], { cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", env: { ...process.env, ...env } });
   const [o, e] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
   return { code: await p.exited, out: (o + e).trim() };
 }
@@ -220,7 +221,7 @@ export async function demoBoard(dir: string | undefined, keep: boolean): Promise
     expect("recipes/INDEX.md is reported for T-001 and T-004", ov.code === 1 && /recipes\/INDEX\.md: T-001, T-004/.test(ov.out), ov.out);
 
     step("The orchestrator starts a background waiter for T-004, then T-001 … T-003 merge at the same moment");
-    const waiter = Bun.spawn([...self, "wait", "--as", "demo", "--every", "5", "T-004"], { cwd: P, stdout: "pipe", stderr: "pipe" });
+    const waiter = spawnOwn([...self, "wait", "--as", "demo", "--every", "5", "T-004"], { cwd: P, stdout: "pipe", stderr: "pipe" });
     const stateFile = join(home, "locks", "wait-demo.json");
     for (let i = 0; i < 100 && !existsSync(stateFile); i++) await sleep(100);
     const merges = await Promise.all(["T-001", "T-002", "T-003"].map((id) => vtAsync(["ticket", "merge", id], P)));
@@ -245,9 +246,9 @@ export async function demoBoard(dir: string | undefined, keep: boolean): Promise
     expect("merged; INDEX.md on main lists both new recipes in order", green.code === 0 && /Crêpes[\s\S]*Omelette[\s\S]*Pancakes/.test(gitOk(P, "show", "origin/main:recipes/INDEX.md")), green.out);
 
     step("A dev server keeps running in T-002's worktree; all four sessions fill in their answer and finish");
-    const server = Bun.spawn([...self, "playground", "sleep", "300"], { cwd: wt("T-002"), stdout: "ignore", stderr: "ignore" });
+    const server = spawnOwn([...self, "playground", "sleep", "300"], { cwd: wt("T-002"), stdout: "ignore", stderr: "ignore" });
     // The orchestrator waits for T-003; T-005 depends on it.
-    const depWaiter = Bun.spawn([...self, "wait", "--as", "demo-deps", "--every", "5", "T-003"], { cwd: P, stdout: "pipe", stderr: "pipe" });
+    const depWaiter = spawnOwn([...self, "wait", "--as", "demo-deps", "--every", "5", "T-003"], { cwd: P, stdout: "pipe", stderr: "pipe" });
     for (let i = 0; i < 100 && !existsSync(join(home, "locks", "wait-demo-deps.json")); i++) await sleep(100);
     await sleep(500);
     for (const id of ["T-001", "T-002", "T-003", "T-004"]) answer(id, `Done in the demo. Tests: vixtab playground check (green).`);
@@ -292,7 +293,7 @@ export async function demoBoard(dir: string | undefined, keep: boolean): Promise
     expect("T-005 merged and done", m5.code === 0 && d5.code === 0, m5.out + "\n" + d5.out);
 
     step("A session dies while holding a lock; the next one takes it over");
-    const holder = Bun.spawn([...self, "lock", "demo-stale", "--", ...self, "playground", "sleep", "8"], { cwd: P, stdout: "ignore", stderr: "ignore" });
+    const holder = spawnOwn([...self, "lock", "demo-stale", "--", ...self, "playground", "sleep", "8"], { cwd: P, stdout: "ignore", stderr: "ignore" });
     const lockDir = join(home, "locks", "demo-stale.lock", "owner.json");
     for (let i = 0; i < 100 && !existsSync(lockDir); i++) await sleep(100);
     holder.kill("SIGKILL");
@@ -330,9 +331,9 @@ async function demoTabs(dir: string, trust: boolean): Promise<void> {
   // Claude Code opens only sessions of the window's own folder: the demo runs in a window that has the playground open.
   let win = windows().find((w) => w.folders.some((f) => samePath(f, P)))?.pid ?? null;
   if (!win) {
-    const code = Bun.which("code") ?? fail(`open ${native(P)} in VS Code, then run this command again`, 2);
+    const code = which("code") ?? fail(`open ${native(P)} in VS Code, then run this command again`, 2);
     console.log(`Opening the playground in a new VS Code window: ${native(P)}`);
-    Bun.spawn([code, "-n", P], { stdout: "ignore", stderr: "ignore" });
+    spawnOwn([code, "-n", P], { stdout: "ignore", stderr: "ignore" });
     win = await waitForWindow(P);
     if (!win) fail("the new window did not register (is the VixTab extension enabled there?)", 7);
     await sleep(3000);
@@ -355,7 +356,7 @@ async function demoTabs(dir: string, trust: boolean): Promise<void> {
   for (const o of opened.reverse()) {
     await sleep(2000);
     console.log(`Closing ${o.label}…`);
-    console.log(indent(vt(["session", "close", o.label, o.pid, "--cwd", P], P, env).out));
+    console.log(indent(vt(["session", "close", o.label, o.pid], P, env).out));
   }
 }
 
@@ -376,13 +377,23 @@ async function demoHeavy(): Promise<void> {
   console.log(`\nA run capped at 512 MB tries to use 1.5 GB (${platform.memoryCapKind()}):`);
   const over = await vtAsync(["heavy", "--mem", "512M", "--", ...self, "playground", "hog", "1536M", "3"], cwd, env);
   console.log(`  exit ${over.code} — ${over.code !== 0 ? "stopped by the cap, as intended" : "NOT stopped (no memory cap on this machine)"}`);
-  rmSync(cwd, { recursive: true, force: true });
+  tidy(cwd, { recursive: true });
   if (runs.some((r) => r.code !== 0)) process.exitCode = 1;
 }
 
+export const OPTIONS: Options = {
+  create: "",
+  demo: "--dir <folder> --keep --trust",
+  check: "",
+  reset: "",
+  remove: "",
+  sleep: "",
+  hog: "",
+};
+
 export async function playground(argv: string[]): Promise<void> {
   const [action, ...rest] = argv;
-  const a = parseArgs(rest, ["dir"]);
+  const a = parseArgs(rest, specOf(argv, OPTIONS));
   switch (action) {
     case "create":
       createPlayground(a._[0] ?? defaultDir());

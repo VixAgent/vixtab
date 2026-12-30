@@ -6,6 +6,7 @@
 // Usage: bun scripts/build.ts [--targets linux-x64,win32-x64,linux-arm64] [--no-vsix]
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { COMPILED_WITH } from "../src/core/self.ts";
 
 const ROOT = join(import.meta.dir, "..");
 const DIST = join(ROOT, "dist");
@@ -103,7 +104,7 @@ for (const t of targets) {
   const outDir = join(DIST, t), exe = join(outDir, spec.exe);
   mkdirSync(outDir, { recursive: true });
   console.log(`\n== CLI ${t}`);
-  sh([process.execPath, "build", "src/cli.ts", "--compile", "--minify", `--target=${spec.bun}`, `--compile-executable-path=${await runtimeFor(spec)}`, "--outfile", exe]);
+  sh([process.execPath, "build", "src/cli.ts", "--compile", "--minify", ...COMPILED_WITH, `--target=${spec.bun}`, `--compile-executable-path=${await runtimeFor(spec)}`, "--outfile", exe]);
   if (!spec.exe.endsWith(".exe")) chmodSync(exe, 0o755);
   for (const f of ["LICENSE", "README.md"]) cpSync(join(ROOT, f), join(outDir, f));
   archive(join(DIST, spec.archive), outDir, [spec.exe, "LICENSE", "README.md"]);

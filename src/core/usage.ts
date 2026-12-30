@@ -8,12 +8,13 @@
 // pauses its ticket sessions until the limit resets (vixtab watch usage, vixtab usage wait), and `session open` refuses.
 //
 // Not a public API of Claude Code: checked with Claude Code 2.1.31x on Windows. `vixtab doctor` reads it.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CACHE } from "./bridge.ts";
 import { claudeDir } from "./claude.ts";
 import { readPrefs, savePrefs } from "./prefs.ts";
-import { HOME, VixError, fail, sleep } from "./util.ts";
+import { sweepTemps } from "./locks.ts";
+import { HOME, VixError, fail, sleep, writeAtomic } from "./util.ts";
 
 export const USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 export const DEFAULT_LIMIT = 96;
@@ -97,23 +98,25 @@ function login(): Login {
 // failure nobody asks again before `until`: 1, 2, 4… up to 15 minutes after consecutive 429s, 1 minute after other errors.
 type Cached = { account: string; last?: Usage; error?: { at: number; message: string; until: number; count: number } };
 const cacheFile = () => join(CACHE, "usage.json");
+/** Keep a reading for the others. One that cannot be written (Windows: held open by another process) is only read again sooner. */
 function writeCache(x: Cached) {
-  mkdirSync(CACHE, { recursive: true });
-  const tmp = `${cacheFile()}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(x));
-  renameSync(tmp, cacheFile());
+  try {
+    mkdirSync(CACHE, { recursive: true });
+    sweepTemps(CACHE);
+    writeAtomic(cacheFile(), JSON.stringify(x));
+  } catch {}
 }
 /** A previous reading stands in for a failed one while it is this young; it is marked `stale`. */
 const STALE_OK_MS = 15 * 60_000;
 
 async function fetchUsage(token: string, timeoutMs: number): Promise<{ status: number; body?: any; error?: string }> {
-  let r: Response;
+  let r: Response, text: string;
   try {
     r = await fetch(USAGE_URL, { headers: { Authorization: `Bearer ${token}`, "anthropic-beta": "oauth-2025-04-20" }, signal: AbortSignal.timeout(timeoutMs) });
+    text = await r.text();
   } catch (e) {
     return { status: 0, error: `cannot reach ${USAGE_URL}: ${(e as Error).message}` };
   }
-  const text = await r.text();
   if (!r.ok) {
     let why = text.slice(0, 200);
     try {
@@ -208,6 +211,8 @@ export type WaitOptions = {
   stopped?: () => boolean;
   /** The "waiting: …" line, said once. */
   say?: (line: string) => void;
+  /** After each reading over the limit (or unknown): until when it sleeps now (epoch ms) and why, for a progress record. */
+  onWait?: (until: number, why: string) => void;
 };
 
 /**
@@ -234,14 +239,14 @@ export async function waitBelowLimit(o: WaitOptions): Promise<string | null> {
       if (r.stale) why = r.stale;
       else u = r;
     } catch (e) {
-      if (!(e instanceof VixError)) throw e;
-      why = e.message;
+      why = (e as Error)?.message ?? String(e); // whatever went wrong: a wait of hours does not end on 1 failed reading
     }
     if (!u) {
       // Unknown now (an idle machine lets the access token expire), but every limit we waited for has reset by now.
       if (waitingFor.length && waitingFor.every((l) => l.resetsAt && l.resetsAt <= now()))
         return `below the limit: ${waitingFor.map((l) => `${l.label} reset at ${localTime(l.resetsAt!)}`).join(", ")} (usage unknown now: ${why})`;
       until = now() + every;
+      o.onWait?.(until, `usage unknown: ${why}`);
       continue;
     }
     const over = overLimit(u, limit);
@@ -250,6 +255,7 @@ export async function waitBelowLimit(o: WaitOptions): Promise<string | null> {
     const reset = Math.max(...over.map((l) => l.resetsAt ?? 0));
     // A minute after the reset, so the new window has started; no reset time ⇒ read again after `every`.
     until = reset > now() ? reset + 60_000 : now() + every;
+    o.onWait?.(until, over.map((l) => `${l.label} ${Math.floor(l.percent)} %`).join(", "));
     if (!told) o.say?.(`waiting: ${over.map((l) => overLine(l, limit)).join("; ")} — next reading in ${inTime(until - now())}`);
     told = true;
   }

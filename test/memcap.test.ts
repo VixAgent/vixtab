@@ -7,12 +7,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "../src/core/config.ts";
 import { VixError } from "../src/core/util.ts";
-import { type CapHost, type CapPlan, SERVICE_LEAF, capIsStrong, cappedArgv, describeCap, ownCgroupPath, planCap, prepareCgroup } from "../src/platform/memcap.ts";
+import { type CapHost, type CapPlan, SERVICE_LEAF, capIsStrong, cappedArgv, cgroupHit, describeCap, ownCgroupPath, planCap, prepareCgroup, scopeHit } from "../src/platform/memcap.ts";
 
 const IS_WIN = process.platform === "win32";
 const root = mkdtempSync(join(tmpdir(), "vixtab-memcap-"));
-afterAll(() => rmSync(root, { recursive: true, force: true }));
-for (const k of ["VIXTAB_REPO", "VIXTAB_HOME", "VIXTAB_HEAVY_CAP", "VIXTAB_HEADLESS_MEM"]) delete process.env[k];
+/** What would win over the config of these projects; the test files after this one in the same process have it back. */
+const saved = ["VIXTAB_REPO", "VIXTAB_HOME", "VIXTAB_HEAVY_CAP", "VIXTAB_HEADLESS_MEM"].map((k) => [k, process.env[k]] as const);
+for (const [k] of saved) delete process.env[k];
+afterAll(() => {
+  for (const [k, v] of saved) if (v !== undefined) process.env[k] = v;
+  rmSync(root, { recursive: true, force: true });
+});
 
 const CMD = ["bun", "test", "test/"];
 const GB6 = 6144;
@@ -227,4 +232,22 @@ test.skipIf(IS_WIN)("the cgroup wrapper moves the run's own process before the c
   const b = Bun.spawnSync(bad, { stdout: "pipe", stderr: "pipe" });
   expect(b.exitCode).toBe(125);
   expect(b.stdout.toString()).not.toContain("ran");
+});
+
+describe("whether a run came up against its cap", () => {
+  const events = (oom: number, kill: number) => `low 0\nhigh 0\nmax 41\noom ${oom}\noom_kill ${kill}\noom_group_kill 0\n`, MB = 1048576;
+  test("a cgroup: only what failed at its own limit counts, not a kill because the machine had no memory; the most it held where the kernel says it", () => {
+    const dir = tree("hit", { "a/memory.events": events(1, 1), "a/memory.peak": `${300 * MB}\n`, "b/memory.events": events(0, 1), "b/memory.peak": `${90 * MB}\n`, "c/memory.events": events(2, 2), "d/cgroup.procs": "" });
+    expect(["a", "b", "c", "d", "gone"].map((x) => cgroupHit(join(dir, x)))).toEqual([{ peakMB: 300 }, null, { peakMB: null }, null, null]);
+  });
+  test("a systemd scope: its result is oom-kill, and it held as much as it may; an older systemd says nothing", () => {
+    const show = (active: string, result: string, peak: string | null, max = String(300 * MB)) => scopeHit([`ActiveState=${active}`, `Result=${result}`, `MemoryMax=${max}`, ...(peak === null ? [] : [`MemoryPeak=${peak}`])].join("\n"));
+    expect([
+      show("failed", "oom-kill", String(300 * MB)), show("failed", "oom-kill", String(90 * MB)), show("failed", "oom-kill", "[not set]"), show("failed", "oom-kill", null),
+      show("failed", "oom-kill", "18446744073709551615"), show("inactive", "success", "[not set]", "infinity"), scopeHit(""),
+    ]).toEqual([{ peakMB: 300 }, null, { peakMB: null }, { peakMB: null }, { peakMB: null }, null, null]);
+  });
+  test("its scope gets a name, to be asked for by", () => {
+    expect(cappedArgv({ kind: "systemd", user: true }, CMD, 300, "run-1.scope")).toEqual(["systemd-run", "--user", "--scope", "-q", "--unit=run-1.scope", "-p", "MemoryMax=300M", "-p", "MemorySwapMax=4G", "--nice=10", "--", ...CMD]);
+  });
 });

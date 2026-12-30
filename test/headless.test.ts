@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanEnv } from "../src/core/claude.ts";
 import { wrapperUser } from "../src/core/headless.ts";
+import { gitWith } from "./git.ts";
+import { LIMIT } from "./wait.ts";
 
 const IS_WIN = process.platform === "win32";
 const root = mkdtempSync(join(tmpdir(), "vixtab-headless-"));
@@ -44,10 +46,7 @@ const sh = (cmd: string[], cwd: string, e = env) => {
   const r = Bun.spawnSync(cmd, { cwd, env: e, stdout: "pipe", stderr: "pipe" });
   return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
 };
-const git = (cwd: string, ...a: string[]) => {
-  const r = sh(["git", ...a], cwd);
-  if (r.code !== 0) throw new Error(`git ${a.join(" ")}: ${r.err}`);
-};
+const git = gitWith({ env });
 const vt = (cwd: string, a: string[], e = env) => sh([process.execPath, cli, ...a], cwd, e);
 
 const P = join(root, "project");
@@ -78,14 +77,20 @@ describe("headless doctor and status", () => {
     const text = vt(P, ["doctor", "--headless"]);
     expect(text.code).toBe(0);
     expect(text.out).not.toMatch(/extension/i);
-  });
+  }, LIMIT);
 
   test("a missing login fails the usage check with a clear line, exit code 1", () => {
     const r = vt(P, ["doctor", "--headless"], { ...env, CLAUDE_CONFIG_DIR: empty });
     expect(r.code).toBe(1);
     expect(r.out).toMatch(/^FAIL usage +not logged in: no claude\.ai login/m);
     expect(r.out).toContain("/login");
-  });
+  }, LIMIT);
+
+  test("a repository that git refuses, as another user owns it: said with git's own words and the command it names", () => {
+    const r = vt(P, ["doctor", "--headless", "--json"], { ...env, GIT_TEST_ASSUME_DIFFERENT_OWNER: "1" });
+    expect(JSON.parse(r.out).find((x: { name: string }) => x.name === "repo")).toMatchObject({ status: "FAIL", detail: expect.stringContaining("dubious ownership"), fix: expect.stringMatching(/^git config --global --add safe\.directory /) });
+    expect(r.code).toBe(1);
+  }, LIMIT);
 
   test("a wrapper that fails fails the claude check", () => {
     const bad = join(root, IS_WIN ? "bad.cmd" : "bad");
@@ -95,7 +100,7 @@ describe("headless doctor and status", () => {
     expect(checks.find((x) => x.name === "claude")!.status).toBe("FAIL");
     expect(checks.find((x) => x.name === "wrapper")!.status).toBe("FAIL");
     expect(r.code).toBe(1);
-  });
+  }, LIMIT);
 
   test("status --headless: ready, the board, no extension or window line", () => {
     const r = vt(P, ["status", "--headless"]);
@@ -107,7 +112,7 @@ describe("headless doctor and status", () => {
     expect(j.headless).toBe(true);
     expect(j.ready).toBe(true);
     expect(j.extension).toBeUndefined();
-  });
+  }, LIMIT);
 });
 
 describe("wrapper user and environment", () => {

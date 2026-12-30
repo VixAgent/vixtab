@@ -13,6 +13,8 @@ import type { Config } from "../src/core/config.ts";
 import { emitEvent } from "../src/core/events.ts";
 import { alive } from "../src/core/proc.ts";
 import { IS_WIN, VixError, sleep } from "../src/core/util.ts";
+import { gitWith } from "./git.ts";
+import { LIMIT, until } from "./wait.ts";
 
 const root = mkdtempSync(join(tmpdir(), "vixtab-orchestrator-"));
 const saved: Record<string, string | undefined> = {};
@@ -35,7 +37,7 @@ afterAll(() => {
 // stream-json lines of one turn (init, assistant, result: "answer: <last line of the prompt>", or a note for a hand-over
 // prompt) and appends that turn to its transcript under CLAUDE_CONFIG_DIR, whose last assistant message has a context of
 // CONTEXT=<n> tokens (default 1000). SLEEP=<ms> sleeps first (not when VixTab sends the event again after a stop); USAGE
-// stops at the usage limit (not in the turn that goes on after it); NOSTART exits before the init line.
+// stops at the usage limit (not in the turn that goes on after it); NOSTART exits before the init line, CRASH (Windows) with an access violation.
 const fakeDir = join(root, "fake");
 mkdirSync(fakeDir, { recursive: true });
 writeFileSync(
@@ -50,6 +52,7 @@ const num = (k, d) => Number(new RegExp(k + "=(\\\\d+)").exec(prompt)?.[1] ?? d)
 appendFileSync(join(import.meta.dir, "calls.log"), JSON.stringify({ session: sid, resume: !!at("--resume"), args, prompt, pid: process.pid, orchestrator: process.env.VIXTAB_ORCHESTRATOR ?? null, headless: process.env.VIXTAB_HEADLESS ?? null }) + "\\n");
 const out = (o) => console.log(JSON.stringify(o));
 if (prompt.includes("NOSTART")) { console.error("fake claude: no conversation found"); process.exit(1); }
+if (prompt.includes("CRASH")) require("bun:ffi").dlopen("kernel32.dll", { ExitProcess: { args: ["u32"], returns: "void" } }).symbols.ExitProcess(0xc0000005);
 out({ type: "system", subtype: "init", session_id: sid });
 if (num("SLEEP", 0) && !prompt.includes("VixTab was stopped")) await Bun.sleep(num("SLEEP", 0));
 if (prompt.includes("USAGE") && !prompt.includes("it has reset now")) {
@@ -116,9 +119,6 @@ function start(c: Config, o: Partial<RunOptions>, input: AsyncIterable<string> |
     fresh: false, signals: false, out: (l) => lines.push(JSON.parse(l)), say: (l) => said.push(l), ...o,
   };
   return { lines, said, c, o: full, done: runOrchestrator(c, full, input, d) };
-}
-async function until(what: string, ok: () => boolean, ms = 30_000) {
-  for (const t = Date.now() + ms; !ok(); await sleep(50)) if (Date.now() > t) throw new Error(`timed out: ${what}`);
 }
 const stop = (r: Run) => writeFileSync(join(orchestratorDir(r.c, r.o.name), "stop"), "test\n");
 
@@ -214,7 +214,7 @@ describe("a run", () => {
     idleIn.close();
     stop(idle);
     expect(await idle.done).toBe(0);
-  }, 150_000);
+  }, LIMIT);
 
   test("stopped during a turn: claude is stopped, the event stays queued; the next run goes on with the same session and sends it again", async () => {
     const c = config(), input = channel();
@@ -226,7 +226,7 @@ describe("a run", () => {
     const pid = calls(sid)[1].pid;
     stop(r);
     expect(await r.done).toBe(0);
-    await until("claude stopped", () => !alive(pid), 15_000);
+    await until("claude stopped", () => !alive(pid));
     let st = readState(orchestratorDir(c, "orchestrator"))!;
     expect([r.lines.length, st.pending.map((p) => [p.event, p.interrupted])]).toEqual([1, [["SLEEP=60000 long work", true]]]);
     expect(r.said.at(-1)).toMatch(/^stopped after turn 1 \(1 event\(s\) queued for the next run\)$/);
@@ -244,7 +244,7 @@ describe("a run", () => {
     const r3 = start(c, { fresh: true }, null);
     expect(await r3.done).toBe(0);
     expect([r3.lines.length, r3.lines[0].kind, r3.lines[0].seq, r3.lines[0].session_id === sid]).toEqual([1, "start", 3, false]);
-  }, 90_000);
+  }, LIMIT);
 
   test("one run per name (exit 5); a turn that starts no session ends the run (exit 3) and keeps its event", async () => {
     const c = config(), input = channel();
@@ -261,7 +261,16 @@ describe("a run", () => {
     expect(await r.done).toBe(3);
     expect(r.said.some((l) => /turn 2: claude did not start a session \(exit 1\):\nfake claude: no conversation found/.test(l))).toBe(true);
     expect(readState(orchestratorDir(c, "orchestrator"))!.pending.map((p) => p.event)).toEqual(["NOSTART"]);
-  }, 60_000);
+  }, LIMIT);
+
+  test.skipIf(!IS_WIN)("a claude that crashed in a turn is named", async () => {
+    const input = channel(), r = start(config(), {}, input.it);
+    await until("start", () => r.lines.length === 1);
+    input.send("CRASH\n");
+    expect(await r.done).toBe(3);
+    expect(r.said).toContainEqual(expect.stringMatching(/^turn 2: vixtab: \S+ ended with 0xC0000005 \(.+\): exit 139$/));
+    expect(r.said).toContainEqual(expect.stringMatching(/^turn 2: claude did not start a session \(exit 139\)/));
+  }, LIMIT);
 
   test("the gate: no turn at the usage limit until it resets; a turn that stops at the limit goes on once; a closed resource gate delays a turn, then it runs", async () => {
     const c = config(), input = channel();
@@ -287,7 +296,7 @@ describe("a run", () => {
     expect(calls(sid).slice(-2).map((x) => x.resume)).toEqual([true, true]);
     input.close();
     expect(await r.done).toBe(0);
-  }, 60_000);
+  }, LIMIT);
 });
 
 describe("cli", () => {
@@ -306,10 +315,7 @@ describe("cli", () => {
     const r = Bun.spawnSync(cmd, { cwd, env: env(), stdout: "pipe", stderr: "pipe" });
     return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
   };
-  const git = (cwd: string, ...a: string[]) => {
-    const r = sh(["git", ...a], cwd);
-    if (r.code !== 0) throw new Error(`git ${a.join(" ")}: ${r.err}`);
-  };
+  const git = gitWith({ env: () => env() });
   const vt = (cwd: string, ...a: string[]) => sh([process.execPath, cli, ...a], cwd);
   const project = (name: string) => {
     const dir = join(root, name), P = join(dir, "project");
@@ -349,15 +355,15 @@ describe("cli", () => {
     const P = project("cli");
     expect(vt(P, "ticket", "new", "Soup").code).toBe(0);
     const r = runner(P, "--wait", "--every", "5", "--no-rebase");
-    await until("start", () => r.lines.length === 1, 60_000);
+    await until("start", () => r.lines.length === 1);
     const sid = r.lines[0].session_id;
     r.send("split job 42");
-    await until("stdin turn", () => r.lines.length === 2, 60_000);
+    await until("stdin turn", () => r.lines.length === 2);
     expect(r.lines[1]).toMatchObject({ seq: 2, event: "split job 42", source: "stdin", kind: "event", session_id: sid });
     // A question on the board is a wait event: ask T-001 #1.
     expect(vt(P, "ticket", "claim", "T-001", "--as", "someone").code).toBe(0);
     expect(vt(P, "ticket", "ask", "T-001", "Which soup?").code).toBe(0);
-    await until("wait turn", () => r.lines.length === 3, 60_000);
+    await until("wait turn", () => r.lines.length === 3);
     expect(r.lines[2]).toMatchObject({ seq: 3, event: "ask T-001 #1", source: "wait", kind: "event", session_id: sid, answer: "answer: [wait] ask T-001 #1" });
     const s = vt(P, "orchestrator", "status");
     expect(s.out).toMatch(/^orchestrator orchestrator: running \(pid \d+\)\nsession \S+ · turns 3 · hand-overs 0 · context 1000 tokens · queued 0 · last turn /);
@@ -369,14 +375,14 @@ describe("cli", () => {
     expect(r.err()).toMatch(/stopped after turn 3\n$/);
     expect(vt(P, "orchestrator", "status").out).toMatch(/^orchestrator orchestrator: not running\n/);
     expect(vt(P, "orchestrator", "run").code).toBe(2); // --headless only
-  }, 120_000);
+  }, LIMIT);
 
   test.skipIf(IS_WIN)("SIGTERM stops a run cleanly", async () => {
     const P = project("cli-term");
     const r = runner(P);
-    await until("start", () => r.lines.length === 1, 60_000);
+    await until("start", () => r.lines.length === 1);
     r.p.kill("SIGTERM");
     expect(await r.p.exited).toBe(0);
     expect(r.err()).toMatch(/stop requested: stopping[\s\S]*stopped after turn 1\n$/);
-  }, 60_000);
+  }, LIMIT);
 });

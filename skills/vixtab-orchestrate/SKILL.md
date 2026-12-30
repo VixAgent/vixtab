@@ -16,6 +16,12 @@ Linux and in Git Bash on Windows). User goal / extra instructions: $ARGUMENTS
 - `vt doctor --brief`. Report any FAIL line with its fix to the user; do not work around it.
   WARN `pkg cache` (the package cache is on another volume than the worktrees) ⇒ tell the user the fix it prints; it is a
   machine setting: do not change it yourself. WARN `worktrees` with leftovers ⇒ suggest `vt worktree prune` (`--dry-run` first).
+  WARN `flaky` (a test retried on timeouts under load 3 times in 7 days, `vt flaky` lists them) ⇒ consider a ticket to raise
+  its limit or make it faster. Merges or `vt test` slow ⇒ `vt test --stats` and `vt doctor`, and a ticket for their hints
+  (split "auto", narrower deps from `vt test --suggest-deps`, a faster floor file). `does not say what it builds on` in the output ⇒
+  a type check or a linter runs again for the tests below it: `"after": []` on the test step in `tests`, or the build it needs. WARN `main` (a test is red on main) ⇒ as for
+  a `main-red` event (step 3). WARN `merges` ⇒ it names a returned ticket, or why tickets are tested one at a time and not in batches
+  (what is red only in a clean checkout, with the files it lacks): a ticket that makes the project's `setup` create them.
 - "no board" ⇒ ask the user, then `vt init` (creates the private board and its config outside the repository; nothing is
   committed or pushed).
 - A warning "this board is on <remote>/<branch>, published with your code" ⇒ a board made by an older VixTab. `vt ticket list`:
@@ -69,8 +75,29 @@ for the tickets still running, so nothing is missed while you work; then handle 
 - `ready <ID>` ⇒ a waiting ticket's last After ticket is done: dispatch it (step 2) and add it to the waiter.
 - `ask <ID> #n` ⇒ `vt ticket show <ID> --questions`. If you can answer: `vt ticket answer <ID> "<answer>"`, then SendMessage the
   answer (1–2 lines) to NAME. If only the user can answer, ask the user, then do the same.
-- `rebase <ID> <files>` ⇒ SendMessage to NAME: `main now changes <files>; rebase on main and re-run your tests before merging.`
-- `gone <ID>` ⇒ the session exited early. `vt ticket list`: if it has work, open a new session and tell it
+- `returned <ID> <reason> <log>` ⇒ the merge worker gave the ticket back; nothing of it is on main, the other tickets went on. Its
+  session waits for the same event and goes on by itself (a headless one is resumed): do nothing the first time. The board says
+  ⏳ RETURNED until it is handed over again. It came back for the same reason twice, or its tab is gone ⇒ read the message
+  (`vt status`), then help with one line to NAME, or `Continue ticket <ID> …` in a new session as for `gone`.
+- `rebase <ID> <files>` ⇒ SendMessage to NAME: `main now changes <files>; rebase on main and re-run vt test before you hand over.` Not
+  for a ticket ⏳ HANDED OVER: the merge worker puts it on the newest main itself.
+- `main-red <commit> <ID> <test>` ⇒ a test the merges skipped is red on main; `<ID>` is the ticket whose commit broke it.
+  Nothing is released from a red main and every merge runs that test until it is green, so put this first, before other
+  tickets: a new ticket that fixes it (`vt ticket new "Fix <test> on main"`, body: the test, the commit, `vt status`'s `red:`
+  line), or, when the fix is not clear within minutes, one that reverts the commit (`git revert <commit>`). Tell the user in
+  one line. Other merges go on: the same failure does not stop them. `-` for the commit ⇒ no commit broke it (the date, the
+  environment, a tool's update): one ticket to find out what changed. Do not write `deps` by hand for it: VixTab learned them.
+  A red step without files (a build) stops them all, and only a ticket whose own run is green gets in: the fix mends what that
+  step had hidden too, and 2 red steps that have nothing to do with each other are 1 ticket, or 2 handed over together.
+  A ticket that came back with "main was red in <step or file> at <commit>", or "<file> gave no result of its own on main", waits
+  for this fix only: once `vt verify status` lists nothing red, SendMessage to its NAME: `main is green: hand over again.`
+  "<file> was red in the same way on main <commit>, and nobody has looked on <commit> yet: hand over again once main is verified"
+  waits for the verification of main, which has started: `vt verify --wait <the second commit>` in the
+  background; once it ends, red or green, SendMessage to its NAME: `main is verified: hand over again.`
+- VS Code or the machine restarted ⇒ `vt session restore --wait-gate` in the background: it brings the sessions of all tickets in work back and
+  prints step 2's `session=` line for each (`existing=yes`: it still ran). Then restart the waiter with the new PIDs and both watchers, and
+  SendMessage to each NAME: `VS Code restarted: go on with ticket <ID>.` A single `gone <ID> … vixtab session restore <ID>` ⇒ the same for that ticket.
+- `gone <ID>` alone ⇒ the session exited early. `vt ticket list`: if it has work, open a new session and tell it
   `Continue ticket <ID> with the vixtab-ticket skill (claim with --takeover).`; otherwise `vt ticket release <ID>` and requeue.
 - `vt watch ram` exited with ALERT ⇒ stop opening; tell the most recently opened session that runs a heavy step to pause at a
   safe point; resume when `vt session count` says `open: yes`.
@@ -82,6 +109,8 @@ for the tickets still running, so nothing is missed while you work; then handle 
   3. Handover note (each paused ticket: ID, model; the queue; the reset time) ⇒ `vt board write HANDOVER.md --file <file>`.
   4. Tell the user in one line: the limit, its reset time, the paused tickets.
   5. Start `vt usage wait` in the background and do nothing until it exits: it sleeps until the limit resets.
+- `vt watch ram` or `vt watch usage` ended without an ALERT line (`STOPPED watch …`, a crash) ⇒ nothing is watched any more,
+  whatever the exit code: start it again; if it stops again, tell the user its last line.
 - `vt usage wait` exited (`below the limit …`) ⇒ resume: for each paused ticket `vt session open <ID>` (step 2) and SendMessage
   `Continue ticket <ID> with the vixtab-ticket skill (claim with --takeover).`; then restart the waiter and `vt watch usage`,
   dispatch what is ready, and tell the user.
@@ -99,7 +128,7 @@ for the tickets still running, so nothing is missed while you work; then handle 
 
 ## 5. Finish
 All tickets done ⇒ stop your background tasks (`vt watch ram` and `vt watch usage` never exit on their own while all is well), `vt procs orphans --kill`,
-`git pull --ff-only` in your checkout (merges went to the remote), run the project's test command once on the result, then tell
+`git pull --ff-only` in your checkout (the merge worker pushed to the remote), run `vt verify --wait HEAD` (the whole suite on the result; exit 1: a test is red, step 3), then tell
 the user one line per ticket (id, title, result) and the test result.
 
 ## 6. Headless orchestrator
@@ -113,7 +142,7 @@ turn at a time. These rules replace the steps above that need tabs, SendMessage 
   no turn while nothing happens.
 - Dispatch headless: `vt session open <ID> <ID> … --headless --wait-gate`. A headless session gets its ticket in its prompt:
   no SendMessage. `done <ID>` needs no close. `exit <ID> <code>`: its run ended; `vt ticket list` says whether it finished,
-  asked, or stopped early (then `vt session resume <ID>`, or `vt ticket release <ID>` and requeue).
+  handed over (nothing to do: `done` or `returned` follows), asked, or stopped early (then `vt session resume <ID>`, or `vt ticket release <ID>` and requeue).
 - `ask <ID> #n`: `vt ticket answer <ID> "<answer>"` also resumes the headless session with the answer. A question only a person
   can answer: put it in your last message as `QUESTION <ID>: <question>`; the answer comes back as a stdin line.
 - End every answer with one short line that says what you did or decided (`dispatched T-004 T-005`, `answered T-003`,

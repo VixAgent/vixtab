@@ -4,4 +4,4 @@ import type { Platform } from "./types.ts";
 import { windows } from "./windows.ts";
 
 export const platform: Platform = IS_WIN ? windows : linux;
-export type { Platform, Proc } from "./types.ts";
+export type { Background, CpuGroup, Platform, Proc } from "./types.ts";

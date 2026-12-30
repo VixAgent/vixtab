@@ -1,12 +1,20 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { LIMIT } from "./wait.ts";
 
+/** The test files after this one in the same process have these back. */
+const saved = ["CLAUDE_CONFIG_DIR", "VIXTAB_PREFS", "VIXTAB_SKILLS_SCOPE", "HOME", "USERPROFILE"].map((k) => [k, process.env[k]] as const);
 // A private Claude config dir and prefs file: the tests must never touch the real ~/.claude/skills or ~/.vixtab/config.json.
 process.env.CLAUDE_CONFIG_DIR = mkdtempSync(join(tmpdir(), "vixtab-claude-"));
 process.env.VIXTAB_PREFS = join(mkdtempSync(join(tmpdir(), "vixtab-prefs-")), "config.json");
 delete process.env.VIXTAB_SKILLS_SCOPE;
+// A home without an installed CLI: with one, only that CLI writes skills (skills-installed.test.ts).
+process.env.HOME = process.env.USERPROFILE = mkdtempSync(join(tmpdir(), "vixtab-home-"));
+afterAll(() => {
+  for (const [k, v] of saved) v === undefined ? delete process.env[k] : (process.env[k] = v);
+});
 const { applyScope, currentScope, globalSkillsDir, installProjectSkills, installSkills, projectSkillsDir, removeSkills, savedScope, skillsStatus } = await import("../src/core/skills.ts");
 
 describe("skills scope", () => {
@@ -44,7 +52,7 @@ describe("skill copies tell their version", () => {
     expect(readFileSync(st[0].file, "utf8")).toContain(`<!-- vixtab-managed v${VERSION}:`);
     writeFileSync(st[1].file, readFileSync(st[1].file, "utf8").replace(`v${VERSION}`, "v0.0.1"));
     expect(skillsStatus(projectSkillsDir(r))[1]).toMatchObject({ state: "outdated", version: "0.0.1" });
-  });
+  }, LIMIT);
 });
 
 describe("skills are per project", () => {
@@ -59,12 +67,12 @@ describe("skills are per project", () => {
     expect(status).not.toContain("vixtab-");
     installProjectSkills(r); // idempotent: no duplicate exclude lines
     expect(readFileSync(join(r, ".git", "info", "exclude"), "utf8").split("/.claude/skills/vixtab-ticket/").length).toBe(2);
-  });
+  }, LIMIT);
 
   test("nothing is written to the user-level skills folder", () => {
     installProjectSkills(repo());
     expect(skillsStatus(globalSkillsDir()).every((s) => s.state === "missing")).toBe(true);
-  });
+  }, LIMIT);
 
   test("remove deletes only VixTab's own copies; an edited copy is kept", () => {
     const g = globalSkillsDir();
@@ -85,5 +93,5 @@ describe("skills are per project", () => {
     removeSkills(projectSkillsDir(r));
     expect(existsSync(join(projectSkillsDir(r), "team-skill", "SKILL.md"))).toBe(true);
     expect(skillsStatus(projectSkillsDir(r)).every((s) => s.state === "missing")).toBe(true);
-  });
+  }, LIMIT);
 });

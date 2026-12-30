@@ -12,6 +12,9 @@ import { alive } from "../src/core/proc.ts";
 import { type TabEvent, buildOverview, formatOverview } from "../src/core/tabs.ts";
 import { type Usage, waitBelowLimit } from "../src/core/usage.ts";
 import { IS_WIN, VixError, sleep } from "../src/core/util.ts";
+import { gitWith } from "./git.ts";
+import { ASK, CAPS, CAP_MB, GOES_ON, HOARD, usedUp } from "./hoard.ts";
+import { LIMIT, until } from "./wait.ts";
 
 const root = mkdtempSync(join(tmpdir(), "vixtab-headless-runs-"));
 const started: number[] = [];
@@ -37,7 +40,7 @@ afterAll(async () => {
 
 // The fake claude: logs its arguments (argv.log next to it), prints stream-json lines (init with the session id it was given
 // by --session-id or --resume, its arguments, VIXTAB_HEADLESS, the prompt it read on stdin), then sleeps and exits as the prompt
-// says: SLEEP=<ms> EXIT=<code>; CHILD=1 starts a child that sleeps; FAIL=1 writes to stderr and exits before any line;
+// says: SLEEP=<ms> EXIT=<code>; HOARD=1 takes all the memory it gets, ASKS=1 is refused some and goes on; CHILD=1 starts a child that sleeps; FAIL=1 writes to stderr and exits before any line; CRASH=1 (Windows) ends with an access violation;
 // ASK=<id> asks a question on that ticket with the VixTab CLI (FAKE_VIXTAB) and ends; USAGE=<n>: this session stops at the
 // usage limit in its next n runs (resumes included: the count is kept next to the fake).
 const fakeDir = join(root, "fake");
@@ -76,6 +79,9 @@ if (num("CHILD", 0)) {
 }
 out({ type: "assistant", message: { content: [{ type: "text", text: "working" }] } });
 await Bun.sleep(num("SLEEP", 0));
+if (num("CRASH", 0)) require("bun:ffi").dlopen("kernel32.dll", { ExitProcess: { args: ["u32"], returns: "void" } }).symbols.ExitProcess(0xc0000005);
+if (num("HOARD", 0)) { ${HOARD} }
+if (num("ASKS", 0)) { ${ASK} }
 out({ type: "result", subtype: "success", is_error: false, num_turns: 1, duration_ms: 5, total_cost_usd: 0 });
 process.exit(num("EXIT", 0));
 `,
@@ -83,7 +89,9 @@ process.exit(num("EXIT", 0));
 const fake = IS_WIN ? join(fakeDir, "claude.cmd") : join(fakeDir, "claude");
 writeFileSync(fake, IS_WIN ? `@echo off\r\n"${process.execPath}" "%~dp0claude.ts" %*\r\n` : `#!/bin/sh\nexec "${process.execPath}" "$(dirname "$0")/claude.ts" "$@"\n`);
 if (!IS_WIN) chmodSync(fake, 0o755);
+const bin = process.env.VIXTAB_CLAUDE_BIN;
 process.env.VIXTAB_CLAUDE_BIN = fake;
+afterAll(() => void (bin === undefined ? delete process.env.VIXTAB_CLAUDE_BIN : (process.env.VIXTAB_CLAUDE_BIN = bin))); // for the test files after this one in the same process
 /** The fake's argument lists for one session id, in order. */
 const argvOf = (sid: string): string[][] =>
   readFileSync(join(fakeDir, "argv.log"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((x) => x.session === sid).map((x) => x.args);
@@ -113,26 +121,29 @@ const code = async (p: Promise<unknown>) => {
   }
 };
 /** Wait until the last run of `name` has ended (and is run `run` or later). */
-async function ended(c: Config, name: string, ms = 30_000, run = 1): Promise<Run> {
-  const until = Date.now() + ms;
-  for (;;) {
-    const r = runOf(c, name);
-    if (r && !r.alive && r.run >= run) return r;
-    if (Date.now() > until) throw new Error(`run ${name} still alive: ${r?.state}`);
-    await sleep(100);
-  }
+async function ended(c: Config, name: string, run = 1): Promise<Run> {
+  await until(`run ${name} has ended`, () => ((r) => !!r && !r.alive && r.run >= run)(runOf(c, name)));
+  return runOf(c, name)!;
 }
 /** Run `run` of `name` once its exit is written. */
-async function exited(c: Config, name: string, run: number, ms = 30_000): Promise<Run> {
-  const until = Date.now() + ms;
-  for (;;) {
-    const r = readRun(join(runDir(c, name), String(run)));
-    if (r?.exit && !r.alive) return r;
-    if (Date.now() > until) throw new Error(`run ${run} of ${name}: ${r?.state ?? "none"}`);
-    await sleep(100);
-  }
+async function exited(c: Config, name: string, run: number): Promise<Run> {
+  const now = () => readRun(join(runDir(c, name), String(run)));
+  await until(`run ${run} of ${name} has ended`, () => ((r) => !!r?.exit && !r.alive)(now()));
+  return now()!;
 }
 const lines = (f: string) => readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+/** The events of `name` once one of them is `ok`: the supervisor writes a run's `exit` file first, then its `exit` event, so a run that shows as
+ *  exited may not have its event yet. */
+async function eventsOnce(home: string, name: string, ok: (e: Record<string, any>) => boolean): Promise<Record<string, any>[]> {
+  let ev: Record<string, any>[] = [];
+  await until(`the event of ${name}`, () => {
+    try {
+      ev = lines(join(home, "events.jsonl")).filter((e) => e.id === name);
+    } catch {} // not written yet, or a line being written
+    return ev.some(ok);
+  });
+  return ev;
+}
 const streamOf = (c: Config, name: string, run?: number) => lines(join(run ? join(runDir(c, name), String(run)) : runOf(c, name)!.dir, "stream.jsonl"));
 const track = (r: Run | null) => r?.pid && started.push(r.pid);
 /** Lines a call prints with console.log, and its exit code. */
@@ -167,11 +178,32 @@ describe("headless runs", () => {
     // A new run of the same name is run 2, in its own folder; run 1 stays; its exit is a new event.
     const out2 = await openHeadless(c, "alpha", opts(c, { prompt: "EXIT=4" }), deps());
     expect(out2[0]).toContain(" run=2 dir=");
-    const again = await ended(c, "alpha", 30_000, 2);
+    const again = await ended(c, "alpha", 2);
     expect([again.exit?.code, again.run, again.meta.why]).toEqual([4, 2, "open"]);
     expect(runNumbers(runDir(c, "alpha"))).toEqual([1, 2]);
     expect(exitEvents(c, ["alpha"])[0].key).not.toBe(`exit alpha 0 @${r.exit!.at}`);
-  }, 60_000);
+  }, LIMIT);
+
+  test.skipIf(!CAPS)("a red run that came up against headless.mem says so, with the cap and its peak: out-of-memory without a result, exited with one; nothing of one that did not", async () => {
+    const c = config();
+    c.headless.memMB = CAP_MB;
+    await openHeadless(c, "hoards", opts(c, { prompt: "HOARD=1" }), deps());
+    const r = await ended(c, "hoards"), said = expect.stringMatching(usedUp("headless.mem in vixtab.config.json"));
+    expect([r.exit?.code !== 0, r.exit?.reason, r.exit?.memory, r.state, exitEvents(c, ["hoards"]).map((e) => e.line)]).toEqual([true, "out-of-memory", said, "out-of-memory", [`exit hoards ${r.exit?.code} out-of-memory`]]);
+    expect(await eventsOnce(c.home, "hoards", (e) => e.type === "exit")).toContainEqual(expect.objectContaining({ type: "exit", reason: "out-of-memory", memory: said }));
+    for (const [name, prompt, memory] of [["red", "EXIT=1", undefined], ...(GOES_ON ? [["asks", "ASKS=1 EXIT=1", said] as const] : [])] as const) {
+      await openHeadless(c, name, opts(c, { prompt }), deps());
+      const x = await ended(c, name);
+      expect([x.exit?.code, x.exit?.reason, x.exit?.memory, exitEvents(c, [name]).map((e) => e.line)]).toEqual([1, "exited", memory, [`exit ${name} 1`]]);
+    }
+  }, LIMIT);
+
+  test.skipIf(!IS_WIN)("a claude that crashed: 139, and supervisor.log names the crash", async () => {
+    const c = config();
+    await openHeadless(c, "crash", opts(c, { prompt: "CRASH=1" }), deps());
+    expect((await ended(c, "crash")).exit).toEqual(expect.objectContaining({ code: 139, reason: "exited" }));
+    expect(readFileSync(join(runOf(c, "crash")!.dir, "supervisor.log"), "utf8").trim()).toMatch(/^vixtab: \S+ ended with 0xC0000005 \(.+\): exit 139$/);
+  }, LIMIT);
 
   test("a second run of a name that is alive exits 5 (with its line, existing=yes); a run that fails at once exits 3", async () => {
     const c = config();
@@ -184,7 +216,7 @@ describe("headless runs", () => {
     const e = await openHeadless(c, "gamma", opts(c, { prompt: "FAIL=1 EXIT=7" }), deps()).catch((x) => x);
     expect([e.code, /ended at once \(exited 7;/.test(e.message), /fake claude: refused to start/.test(e.message)]).toEqual([3, true, true]);
     expect(await code(openHeadless(c, "delta", opts(c), deps()))).toBe(2); // neither a ticket nor --prompt
-  }, 60_000);
+  }, LIMIT);
 
   test("the gate: headless.max runs alive refuse the next one (exit 6); the tabs' gate applies too", async () => {
     const c = config(1);
@@ -198,18 +230,19 @@ describe("headless runs", () => {
     await stopRun(runOf(c, "one")!);
     expect(await code(openHeadless(c, "two", opts(c, { prompt: "EXIT=0" }), deps()))).toBe(0); // room again
     await ended(c, "two");
-  }, 60_000);
+  }, LIMIT);
 
   test("--max-minutes stops a run that sleeps", async () => {
     const c = config();
     const t = Date.now();
-    await openHeadless(c, "slow", opts(c, { prompt: "SLEEP=60000", maxMinutes: 0.02 }), deps());
+    // 6 s: the run must report its session before the limit stops it, and a loaded machine starts the fake claude slowly.
+    await openHeadless(c, "slow", opts(c, { prompt: "SLEEP=60000", maxMinutes: 0.1 }), deps());
     track(runOf(c, "slow"));
     const r = await ended(c, "slow");
     expect([r.exit?.reason, r.state]).toEqual(["max-minutes", "stopped (max-minutes)"]);
     expect(alive(r.pid!)).toBe(false);
     expect(Date.now() - t).toBeLessThan(20_000);
-  }, 60_000);
+  }, LIMIT);
 
   test("session close stops the recorded pid and what it started, and nothing else", async () => {
     const c = config();
@@ -227,7 +260,7 @@ describe("headless runs", () => {
     expect([alive(r.pid!), alive(child), alive(other.pid)]).toEqual([false, false, true]);
     expect(readRun(r.dir)?.state).toBe("closed");
     other.kill();
-  }, 60_000);
+  }, LIMIT);
 });
 
 describe("resume", () => {
@@ -242,7 +275,7 @@ describe("resume", () => {
     const first = runOf(c, "rho")!;
     const out = await resumeHeadless(c, "rho", "go on EXIT=0\n", "resume", opts(c), deps());
     expect(out[0]).toMatch(new RegExp(`^session=${first.sessionId} name=rho pid=\\d+ label=TS-rho mode=headless model=fake-model run=2 resumed=resume dir=\\S+$`));
-    const r = await ended(c, "rho", 30_000, 2);
+    const r = await ended(c, "rho", 2);
     expect([r.run, r.exit?.code, r.meta.why, r.meta.resumes, r.sessionId]).toEqual([2, 0, "resume", first.sessionId, first.sessionId]);
     const init = streamOf(c, "rho", 2)[0];
     expect(init.args.slice(0, 5)).toEqual(["-p", "--resume", first.sessionId, "--output-format", "stream-json"]);
@@ -251,7 +284,7 @@ describe("resume", () => {
     expect([init.prompt, init.headless]).toEqual(["go on EXIT=0\n", "1"]);
     // The fake's argv log: the first run with --session-id, the resume with --resume, one session id.
     expect(argvOf(first.sessionId!).map((a) => a[1])).toEqual(["--output-format", "--resume"]);
-  }, 60_000);
+  }, LIMIT);
 
   test("the usage limit: one wait and one resume by itself; stopping at the limit again is failed usage", async () => {
     // The supervisors read no login of this machine (the usage is unknown, claude's reset time has passed) and ask no window.
@@ -267,8 +300,8 @@ describe("resume", () => {
       expect([two.exit?.reason, two.exit?.code, two.meta.why, two.meta.usageResumes, two.meta.resumes]).toEqual(["exited", 0, "usage", 1, one.sessionId]);
       expect(streamOf(c, "u1", 2)[0].args.slice(0, 3)).toEqual(["-p", "--resume", one.sessionId]);
       expect(streamOf(c, "u1", 2)[0].prompt).toMatch(/^You stopped at the Claude usage limit; it has reset now\./);
-      const ev = lines(join(c.home, "events.jsonl")).filter((e) => e.id === "u1");
-      expect(ev.map((e) => e.type)).toEqual(["session_started", "usage_wait", "session_started", "exit"]); // no exit for run 1
+      const ev = await eventsOnce(c.home, "u1", (e) => e.type === "exit" && e.run === 2);
+      expect(ev.map((e) => e.type), `the events of u1: ${JSON.stringify(ev)}`).toEqual(["session_started", "usage_wait", "session_started", "exit"]); // no exit for run 1
       expect(ev[2]).toMatchObject({ run: 2, resumed: "usage", session_id: one.sessionId });
       expect(exitEvents(c, ["u1"]).map((e) => e.line)).toEqual(["exit u1 0"]);
 
@@ -285,7 +318,7 @@ describe("resume", () => {
         else process.env[k] = v;
       }
     }
-  }, 90_000);
+  }, LIMIT);
 });
 
 describe("pieces", () => {
@@ -399,10 +432,7 @@ describe("cli", () => {
     const r = Bun.spawnSync(cmd, { cwd, env: { ...env, ...more }, stdout: "pipe", stderr: "pipe" });
     return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
   };
-  const git = (cwd: string, ...a: string[]) => {
-    const r = sh(["git", ...a], cwd);
-    if (r.code !== 0) throw new Error(`git ${a.join(" ")}: ${r.err}`);
-  };
+  const git = gitWith({ env });
   const vt = (cwd: string, ...a: string[]) => sh([process.execPath, cli, ...a], cwd);
   /** A project with a remote and a board: <root>/<name>/project, its home project.vixtab beside it. */
   const project = (name: string) => {
@@ -431,7 +461,7 @@ describe("cli", () => {
   };
   const statusOf = (P: string) => /- \*\*Status:\*\* (\S+ \S+)/.exec(vt(P, "ticket", "show", "T-001").out)?.[1];
 
-  test("session open --headless T-001, then wait prints exit T-001 0; list and count show the run", () => {
+  test("session open --headless T-001, then wait prints exit T-001 0; list and count show the run", async () => {
     const P = project("cli");
     expect(vt(P, "ticket", "new", "Soup", "--model", "fake-sonnet").code).toBe(0);
     const o = vt(P, "session", "open", "T-001", "--headless", "--no-gate", "--prompt", "EXIT=0");
@@ -441,14 +471,14 @@ describe("cli", () => {
     expect([w.code, w.out.trim()]).toEqual([0, "exit T-001 0"]);
     const init = JSON.parse(readFileSync(join(`${P}.vixtab`, "headless", "T-001", "1", "stream.jsonl"), "utf8").split("\n")[0]);
     expect(init.prompt).toMatch(/^Work on ticket T-001 with the vixtab-ticket skill[\s\S]*# T-001: Soup[\s\S]*\n\nEXIT=0\n$/);
-    // vixtab events: session_started (mode headless) and exit, in that order.
-    const events = lines(join(`${P}.vixtab`, "events.jsonl")).filter((e) => e.id === "T-001");
-    expect(events.map((e) => [e.type, e.mode ?? e.code])).toEqual([["session_started", "headless"], ["exit", 0]]);
+    // vixtab events: session_started (mode headless) and exit, in that order (wait reads the exit file, written just before).
+    const events = await eventsOnce(`${P}.vixtab`, "T-001", (e) => e.type === "exit");
+    expect(events.map((e) => [e.type, e.mode ?? e.code]), `the events of T-001: ${JSON.stringify(events)}`).toEqual([["session_started", "headless"], ["exit", 0]]);
     expect(events[1]).toMatchObject({ reason: "exited", label: "PRO-T-001", session_id: events[0].session_id });
     expect(vt(P, "session", "list").out).toMatch(/PRO-T-001 .* headless exited 0 run=1 model=fake-sonnet started=/);
     expect(vt(P, "session", "count").out).toMatch(/^headless runs: 0\/2$/m);
     expect(vt(P, "session", "open", "T-001", "--max-turns", "3").code).toBe(2); // --max-turns goes with --headless
-  }, 120_000);
+  }, LIMIT);
 
   test("a run asks and exits (❓ ASK); ticket answer resumes it with --resume (⏳ DOING); session resume and claim --takeover too", async () => {
     const P = project("cli2");
@@ -492,5 +522,5 @@ describe("cli", () => {
     const four = await runEnded(P, 4);
     expect(lines(join(four.dir, "stream.jsonl"))[0].prompt).toMatch(/^The claim of ticket T-001 was taken over for you/);
     expect(runNumbers(join(`${P}.vixtab`, "headless", "T-001"))).toEqual([1, 2, 3, 4]);
-  }, 180_000);
+  }, LIMIT);
 });

@@ -9,17 +9,19 @@ import { type Args, has } from "./args.ts";
 import { boardDir, isLegacy, legacyNotice } from "./boardstore.ts";
 import { cleanEnv, findClaudeBinary } from "./claude.ts";
 import { type Config, mainRef } from "./config.ts";
-import { fetchMain } from "./mainline.ts";
+import { fetchMain } from "./maingit.ts";
+import { which } from "./program.ts";
 import { run } from "./run.ts";
 import { readUsage, shortLine } from "./usage.ts";
 import { fmtMB, native } from "./util.ts";
 import { platform } from "../platform/index.ts";
 
-export type Check = { status: "OK" | "WARN" | "FAIL"; name: string; detail: string; fix?: string };
+/** INFO: nothing to fix, worth a line also with --brief. */
+export type Check = { status: "OK" | "INFO" | "WARN" | "FAIL"; name: string; detail: string; fix?: string };
 
 /** VS Code (or its server, for Remote SSH) is installed for this user: an extension folder exists or `code` is on PATH. */
 export const vscodeInstalled = () =>
-  platform.vscodeExtensionRoots().some((r) => existsSync(r)) || !!Bun.which("code") || !!Bun.which("code-insiders");
+  platform.vscodeExtensionRoots().some((r) => existsSync(r)) || !!which("code") || !!which("code-insiders");
 
 /** `--headless` given, or no VS Code on this machine. */
 export const isHeadless = (a: Args) => has(a, "headless") || !vscodeInstalled();

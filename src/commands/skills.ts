@@ -1,8 +1,8 @@
 // vixtab skills scope | install | remove | status — the Claude Code skills and where they apply.
-import { has, parseArgs } from "../core/args.ts";
+import { type Options, has, parseArgs, specOf } from "../core/args.ts";
 import { findRepo } from "../core/config.ts";
 import {
-  applyScope, currentScope, globalSkillsDir, installProjectSkills, installSkills, parseScope, projectSkillsDir, removeSkills, savedScope, skillsStatus,
+  applyScope, currentScope, globalSkillsDir, installGlobalSkills, installProjectSkills, parseScope, projectSkillsDir, removeSkills, savedScope, skillsStatus,
 } from "../core/skills.ts";
 import { native } from "../core/util.ts";
 
@@ -22,9 +22,16 @@ export const HELP = `vixtab skills — the Claude Code skills vixtab-orchestrate
 Ticket sessions start in the repository root, so they see project skills; linked worktrees without their own .claude/skills
 use the main checkout's (Claude Code 2.1.277+).`;
 
+export const OPTIONS: Options = {
+  scope: "--force",
+  install: "--global --commit --force",
+  remove: "--global",
+  status: "",
+};
+
 export async function skills(argv: string[]): Promise<void> {
   const [action, ...rest] = argv;
-  const a = parseArgs(rest);
+  const a = parseArgs(rest, specOf(argv, OPTIONS));
   switch (action) {
     case "scope": {
       if (!a._[0]) {
@@ -36,8 +43,11 @@ export async function skills(argv: string[]): Promise<void> {
       return;
     }
     case "install":
-      if (has(a, "global")) for (const n of installSkills(globalSkillsDir(), has(a, "force"))) console.log(n);
-      else for (const n of installProjectSkills(findRepo(), { force: has(a, "force"), commit: has(a, "commit") })) console.log(n);
+      if (has(a, "global")) for (const n of installGlobalSkills({ force: has(a, "force") })) console.log(n);
+      else {
+        for (const n of installProjectSkills(findRepo(), { force: has(a, "force"), commit: has(a, "commit") })) console.log(n);
+        if (currentScope() === "global") console.log("these are this project's own copies: here they override the skills for every project (--global writes those)");
+      }
       return;
     case "remove":
       for (const n of removeSkills(has(a, "global") ? globalSkillsDir() : projectSkillsDir(findRepo()))) console.log(n);

@@ -3,9 +3,11 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fmtDuration } from "../src/core/format.ts";
 import {
-  buildOverview, closedTabs, fmtDuration, goneEvents, logTab, openTabByLabel, parseCodeStatus, type Project, readTabLog, type TabEvent, trimLog,
+  buildOverview, closedTabs, goneEvents, logTab, openTabByLabel, parseCodeStatus, type Project, readTabLog, type TabEvent, trimLog,
 } from "../src/core/tabs.ts";
+import { LIMIT } from "./wait.ts";
 
 const now = 1_800_000_000_000;
 const min = 60_000;
@@ -81,6 +83,8 @@ describe("closed history", () => {
     const ev = [open("a", "T-001", 0), close("a", "T-001", 10), open("a", "T-001", 20)];
     expect(closedTabs(ev, new Set())).toEqual([]);
     expect(openTabByLabel(ev, "T-001")?.at).toBe(20);
+    expect(openTabByLabel([open("f", "T-001 (fork) (fork)", 5)], "T-001")?.sessionId).toBe("f");
+    expect(openTabByLabel([open("f", "T-0011", 5)], "T-001")).toBeNull();
     expect(openTabByLabel([open("a", "T-001", 0), close("a", "T-001", 10)], "T-001")).toBeNull();
   });
 
@@ -188,5 +192,5 @@ describe("vixtab tabs --json on fixture folders", () => {
     } finally {
       child.kill();
     }
-  }, 60_000);
+  }, LIMIT);
 });

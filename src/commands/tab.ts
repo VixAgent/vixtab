@@ -1,5 +1,5 @@
 // vixtab tab layout | even | open <session> | close <label> — low-level tab control through the VixTab extension.
-import { has, parseArgs, str } from "../core/args.ts";
+import { type Options, has, parseArgs, specOf, str } from "../core/args.ts";
 import { callerWindow, census, layout, openTicketWindow, send, windows } from "../core/bridge.ts";
 import { loadConfig } from "../core/config.ts";
 import { fail } from "../core/util.ts";
@@ -15,9 +15,19 @@ export const HELP = `vixtab tab — tab control of the current VS Code window (n
   tab windows                            VS Code windows that run the extension: kind, Claude tabs, folders
   tab new-window                         open a ticket window on this repository (prints its extension-host pid)`;
 
+export const OPTIONS: Options = {
+  layout: "--json",
+  even: "",
+  open: "--prompt <text> --focus --here",
+  close: "",
+  join: "",
+  windows: "",
+  "new-window": "",
+};
+
 export async function tab(argv: string[]): Promise<void> {
   const [action, ...rest] = argv;
-  const a = parseArgs(rest, ["prompt"]);
+  const a = parseArgs(rest, specOf(argv, OPTIONS));
   switch (action) {
     case "layout": {
       const l = await layout();

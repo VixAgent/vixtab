@@ -6,8 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { repoKey } from "../src/core/remote.ts";
+import { finishText } from "../src/commands/remote.ts";
 import { sampleTranscript } from "../src/core/transcript.ts";
 import { samePath } from "../src/core/util.ts";
+import { gitWith } from "./git.ts";
+import { STAY } from "./temp.ts";
+import { LIMIT, until } from "./wait.ts";
 
 const IS_WIN = process.platform === "win32";
 const root = mkdtempSync(join(tmpdir(), "vixtab-remote-"));
@@ -17,6 +21,7 @@ const prefs = join(root, "prefs"), cache = join(root, "cache");
 const env: Record<string, string> = {
   ...(process.env as Record<string, string>),
   GIT_CONFIG_GLOBAL: join(root, "empty.gitconfig"),
+  VIXTAB_VERIFY: "0", // no verification of main in the background
   GIT_CONFIG_NOSYSTEM: "1",
   CLAUDE_CONFIG_DIR: join(root, "claude"),
   VIXTAB_PREFS: join(prefs, "config.json"),
@@ -120,18 +125,7 @@ async function sh(cmd: string[], cwd: string, input?: string, extraEnv: Record<s
   return { code: await p.exited, out, err };
 }
 const vt = (cwd: string, ...a: string[]) => sh([process.execPath, cli, ...a], cwd);
-const git = (cwd: string, ...a: string[]) => {
-  const r = Bun.spawnSync(["git", ...a], { cwd, env, stdout: "pipe", stderr: "pipe" });
-  if (r.exitCode !== 0) throw new Error(`git ${a.join(" ")}: ${r.stderr.toString()}`);
-  return r.stdout.toString();
-};
-async function until(what: string, ok: () => boolean, ms = 20_000) {
-  const end = Date.now() + ms;
-  while (!ok()) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
-    await Bun.sleep(50);
-  }
-}
+const git = gitWith({ env });
 /** A running `remote watch`: its stdout lines as they come. */
 function startWatch(...a: string[]) {
   const p = Bun.spawn([process.execPath, cli, "remote", "watch", ...a], { cwd: root, env, stdout: "pipe", stderr: "pipe" });
@@ -225,14 +219,14 @@ describe("connect, status, disconnect", () => {
     expect(r.err).toContain("vixtab remote connect");
     expect((await vt(root, "remote", "connect", "http://jobs.example.com")).code).toBe(2);
     expect(JSON.parse((await vt(root, "remote", "status", "--json")).out).connected).toBe(false);
-  });
+  }, LIMIT);
 
   test("a refused token exits 3 and stores nothing", async () => {
     const r = await sh([process.execPath, cli, "remote", "connect", URL_], root, "wrong-token\n");
     expect(r.code).toBe(3);
     expect(r.err).toContain("refused the token");
     expect(existsSync(join(prefs, "remote.json"))).toBe(false);
-  });
+  }, LIMIT);
 
   test("connect checks the token with one updates call, stores it for the current user only, and never prints it", async () => {
     const before = srv.requests.length;
@@ -257,7 +251,7 @@ describe("connect, status, disconnect", () => {
     const js = JSON.parse((await vt(root, "remote", "status", "--json")).out);
     expect(js).toMatchObject({ connected: true, url: URL_, cursor: "2", jobs: 2, watch: null });
     expect(JSON.stringify(js)).not.toContain(TOKEN);
-  });
+  }, LIMIT);
 });
 
 describe("watch", () => {
@@ -293,7 +287,7 @@ describe("watch", () => {
     expect(c.jobs.map((j: any) => [j.id, j.state])).toEqual([["JOB-1", "done"], ["JOB-2", "done"]]);
     expect(JSON.parse((await vt(root, "remote", "status", "--json")).out).watch.pid).toBe(w2.p.pid);
     await w2.stop();
-  }, 60_000);
+  }, LIMIT);
 
   test("--parent: the watch stops once that process is gone and frees the lock for the next one", async () => {
     expect((await vt(root, "remote", "watch", "--parent", "abc")).code).toBe(2);
@@ -305,11 +299,11 @@ describe("watch", () => {
     expect(w.p.exitCode).toBeNull();
     parent.kill();
     await parent.exited;
-    const code = await Promise.race([w.p.exited, Bun.sleep(10_000).then(() => "still running")]);
-    expect(code).toBe(0);
-    await until("its last words on stderr", () => w.err().includes(`the parent process ${parent.pid} is gone`), 5000);
+    await until("the watch ends", () => w.p.exitCode !== null);
+    expect(w.p.exitCode).toBe(0);
+    await until("its last words on stderr", () => w.err().includes(`the parent process ${parent.pid} is gone`));
     expect(existsSync(lock)).toBe(false);
-  }, 30_000);
+  }, LIMIT);
 });
 
 describe("show and log", () => {
@@ -323,7 +317,7 @@ describe("show and log", () => {
     expect(other.code).toBe(4);
     expect(other.err).toContain("job JOB-9 not found");
     expect(other.err).toContain("belongs to another user");
-  });
+  }, LIMIT);
 
   test("log reads every page; --follow goes on while the job runs and stops when it has ended", async () => {
     const r = await vt(root, "remote", "log", "JOB-1");
@@ -342,7 +336,7 @@ describe("show and log", () => {
     expect(done.out).toContain("starting");
     expect(done.out).toContain("finished");
     expect(done.err).toContain("(job JOB-3 is done");
-  }, 30_000);
+  }, LIMIT);
 });
 
 describe("open", () => {
@@ -384,7 +378,7 @@ process.exit(process.exitCode ?? 0);
     expect((await vt(root, "remote", "repo", "add", clone)).out).toContain("already allowed");
     expect((await vt(root, "remote", "repo", "list")).out).toContain(origin);
     expect((await vt(root, "remote", "repo", "remove", join(root, "plain"))).code).toBe(2);
-  });
+  }, LIMIT);
 
   test("open: the ticket, a worktree on the job branch, .vixtab-result.md outside git, the tab with the prompt, opened", async () => {
     const r = await open("JOB-1");
@@ -415,7 +409,7 @@ process.exit(process.exitCode ?? 0);
     const again = await open("JOB-1", "--no-tab");
     expect(again.code).toBe(0);
     expect(again.out).toContain("is already claimed");
-  }, 60_000);
+  }, LIMIT);
 
   test("a merged job: the worktree starts from its last commit (the branch is gone); --no-tab sends no event", async () => {
     const n = srv.events.length;
@@ -427,7 +421,7 @@ process.exit(process.exitCode ?? 0);
     expect(readFileSync(join(W, ".vixtab-result.md"), "utf8")).toContain("(no log lines)");
     expect(srv.events.length).toBe(n);
     expect((await open("JOB-9")).code).toBe(4);
-  }, 60_000);
+  }, LIMIT);
 
   /** The transcripts imported into the clone's project folder (CLAUDE_CONFIG_DIR of the tests). */
   const imported = () => {
@@ -458,7 +452,7 @@ process.exit(process.exitCode ?? 0);
     expect(tab.prompt).toContain("work only in that worktree");
     expect(r.out).toMatch(new RegExp(`^session=${id} `, "m"));
     expect(JSON.parse(readFileSync(join(cache, "remote", "tabs", "JOB-1.json"), "utf8")).sessionId).toBe(id);
-  }, 60_000);
+  }, LIMIT);
 
   test("a transcript that does not match its SHA-256 is not imported: the tab opens on .vixtab-result.md, with the reason", async () => {
     srv.transcript = { ...srv.transcript, kept: true, pending: 0, sha: "0".repeat(64) };
@@ -472,7 +466,7 @@ process.exit(process.exitCode ?? 0);
     expect(tab.gate).toBe(false); // --no-gate: the tab opens whatever the resource gate says
     expect(tab.prompt).toContain("read .vixtab-result.md");
     srv.transcript.kept = false;
-  }, 60_000);
+  }, LIMIT);
 
   test("watch tells the job source that the tab closed, once", async () => {
     const w = startWatch();
@@ -480,7 +474,7 @@ process.exit(process.exitCode ?? 0);
     await until("the tab record to go", () => !existsSync(join(cache, "remote", "tabs", "JOB-1.json")));
     await w.stop();
     expect(srv.events.filter((e) => e.type === "closed").length).toBe(1);
-  }, 30_000);
+  }, LIMIT);
 
   // ── Jobs offered to run on this machine ──────────────────────────────────────────────────────────────────────────────────
   const offered = (id: string, more: any = {}) => ({
@@ -519,11 +513,11 @@ process.exit(process.exitCode ?? 0);
     await w2.stop();
     expect(srv.requests.slice(mark2).find((x) => x.path === "/jobs/next")?.query.get("after")).toBe("JOB-6");
     expect(w2.lines.filter((l) => l.includes(" offered"))).toEqual([]);
-  }, 60_000);
+  }, LIMIT);
 
   test("accept: ticket and worktree from the base, the job's prompt pre-filled, opened; watch reports busy, merged, usage, pushed, idle, closed", async () => {
     const SID = "22222222-3333-4444-8555-666666666666";
-    const cli = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdout: "ignore", stderr: "ignore" }); // the tab's Claude CLI
+    const cli = Bun.spawn([process.execPath, "-e", STAY], { env: { ...process.env }, stdout: "ignore", stderr: "ignore" }); // the tab's Claude CLI
     try {
       const sessions = join(root, "claude", "sessions"), reg = join(sessions, `${cli.pid}.json`);
       mkdirSync(sessions, { recursive: true });
@@ -582,7 +576,7 @@ process.exit(process.exitCode ?? 0);
     } finally {
       cli.kill();
     }
-  }, 90_000);
+  }, LIMIT);
 
   test("decline reports once, with its reason; a declined job is not accepted", async () => {
     const r = await vt(root, "remote", "decline", "JOB-6", "--reason", "not  this week");
@@ -596,7 +590,7 @@ process.exit(process.exitCode ?? 0);
     const acc = await drive({}, "accept", "JOB-6");
     expect(acc.code).toBe(5);
     expect(acc.err).toContain("you declined job JOB-6");
-  }, 30_000);
+  }, LIMIT);
 
   test("disconnect forgets the token and the cache", async () => {
     const r = await vt(root, "remote", "disconnect");
@@ -605,5 +599,12 @@ process.exit(process.exitCode ?? 0);
     expect(existsSync(join(cache, "remote", "jobs.json"))).toBe(false);
     expect(existsSync(join(cache, "remote", "offers.json"))).toBe(false);
     expect(JSON.parse((await vt(root, "remote", "status", "--json")).out).connected).toBe(false);
-  });
+  }, LIMIT);
+});
+
+test("finish text: with tests steps the merge takes no command after --", () => {
+  const text = (more: object) => finishText("merge", { branch: "main", repo: "/r", test: "", tests: null, ...more } as any, "T-1", "origin", "b", "main", null);
+  expect(text({ tests: { steps: [] }, test: "bun test" })).toContain("vixtab ticket merge T-1 (it rebases");
+  expect(text({ test: "bun test" })).toContain("vixtab ticket merge T-1 -- bun test (");
+  expect(text({})).toContain("vixtab ticket merge T-1 -- <test command> (");
 });

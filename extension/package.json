@@ -3,7 +3,7 @@
   "publisher": "vixagent",
   "displayName": "VixTab — parallel Claude Code tabs",
   "description": "Orchestrate many Claude Code sessions on one repo: one fresh, labeled tab per ticket in its own column, conflict-free merges, context-saving orchestration.",
-  "version": "0.12.1",
+  "version": "1.1.0",
   "license": "MIT",
   "icon": "icon.png",
   "author": "phanthaitrung",
@@ -16,6 +16,12 @@
   "main": "./extension.js",
   "activationEvents": ["onStartupFinished"],
   "extensionKind": ["workspace"],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "VixTab runs git and the project's own commands, so it stays off until you trust the folder."
+    }
+  },
   "extensionDependencies": ["anthropic.claude-code"],
   "contributes": {
     "commands": [
@@ -23,6 +29,9 @@
       { "command": "vixtab.setup", "title": "Set up (vixtab command + Claude Code skills)", "category": "VixTab" },
       { "command": "vixtab.doctor", "title": "Run doctor", "category": "VixTab" },
       { "command": "vixtab.status", "title": "Show status (is this project set up? versions)", "category": "VixTab" },
+      { "command": "vixtab.showProgress", "title": "Show progress (running merges, heavy runs, gate waits)", "category": "VixTab" },
+      { "command": "vixtab.openTimeline", "title": "Open Timeline", "category": "VixTab", "icon": "$(graph)" },
+      { "command": "vixtab.toggleTimelineOrientation", "title": "Toggle Timeline orientation (rows / columns)", "shortTitle": "Rows / columns", "category": "VixTab", "icon": "$(arrow-swap)" },
       { "command": "vixtab.createPlayground", "title": "Create playground", "category": "VixTab" },
       { "command": "vixtab.evenColumns", "title": "Even column widths", "category": "VixTab" },
       { "command": "vixtab.refresh", "title": "Refresh", "category": "VixTab", "icon": "$(refresh)" },
@@ -41,13 +50,19 @@
       "activitybar": [{ "id": "vixtab", "title": "VixTab", "icon": "media/vixtab-activity.svg" }]
     },
     "views": {
-      "vixtab": [{ "id": "vixtab.panel", "name": "VixTab", "icon": "media/vixtab-activity.svg", "contextualTitle": "VixTab" }]
+      "vixtab": [
+        { "id": "vixtab.panel", "name": "VixTab", "icon": "media/vixtab-activity.svg", "contextualTitle": "VixTab" },
+        { "type": "webview", "id": "vixtab.timeline", "name": "Timeline", "icon": "media/vixtab-activity.svg", "contextualTitle": "VixTab Timeline" }
+      ]
     },
     "menus": {
       "view/title": [
         { "command": "vixtab.orchestrate", "when": "view == vixtab.panel", "group": "navigation@1" },
-        { "command": "vixtab.refresh", "when": "view == vixtab.panel", "group": "navigation@2" },
-        { "command": "vixtab.openSettings", "when": "view == vixtab.panel", "group": "navigation@3" }
+        { "command": "vixtab.openTimeline", "when": "view == vixtab.panel", "group": "navigation@2" },
+        { "command": "vixtab.refresh", "when": "view == vixtab.panel", "group": "navigation@3" },
+        { "command": "vixtab.openSettings", "when": "view == vixtab.panel", "group": "navigation@4" },
+        { "command": "vixtab.toggleTimelineOrientation", "when": "view == vixtab.timeline", "group": "navigation@1" },
+        { "command": "vixtab.openTimeline", "when": "view == vixtab.timeline", "group": "navigation@2" }
       ],
       "view/item/context": [
         { "command": "vixtab.clearClosedTabs", "when": "view == vixtab.panel && viewItem == vixtab.closedTabs", "group": "inline" },
@@ -74,9 +89,24 @@
     "configuration": {
       "title": "VixTab",
       "properties": {
-        "vixtab.statusBar": { "type": "boolean", "default": true, "description": "Show the 'VixTab' button in the status bar." },
+        "vixtab.statusBar": { "type": "boolean", "default": true, "description": "Show the 'VixTab' button in the status bar, and the running merges, heavy runs and gate waits of the window's project." },
+        "vixtab.statusBarMaxItems": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 1,
+          "maximum": 6,
+          "markdownDescription": "Most running operations the status bar shows one by one. When more run, it shows the active tab's ticket (if it has one) and a summary: how many run, their mean progress and which finishes next. The tooltip always lists all."
+        },
+        "vixtab.timeline.orientation": {
+          "type": "string",
+          "enum": ["rows", "columns"],
+          "enumDescriptions": ["One ticket per row, time across (a classic Gantt chart).", "One ticket per column, time down; short ticket ids as column headers."],
+          "default": "rows",
+          "markdownDescription": "How the **Timeline** view lays out the ticket tabs. The view's toggle remembers its choice per workspace; this setting is the default."
+        },
         "vixtab.orchestratorPrompt": { "type": "string", "default": "/vixtab-orchestrate ", "description": "Text pre-filled in the orchestrator tab (not sent)." },
         "vixtab.skillsScope": {
+          "scope": "application",
           "type": "string",
           "enum": ["allProjects", "perProject"],
           "enumDescriptions": [
@@ -94,6 +124,7 @@
           "markdownDescription": "Most Claude tabs VixTab opens in one VS Code window, the orchestrator's tab included. Before a ticket tab opens, VixTab counts the Claude tabs each window holds at that moment: the tab goes to the orchestrator's window while it is below this number, then to a ticket window below it, and a new ticket window opens only when every one is full. All tabs of one window share one renderer thread, so fewer tabs per window lag less. `\"tabs\"` in a project's `vixtab.config.json` (`inWindowMax`, `perWindowMax`) overrides it for that project."
         },
         "vixtab.usageLimit": {
+          "scope": "application",
           "type": "integer",
           "default": 96,
           "minimum": 1,

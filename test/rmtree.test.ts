@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { ANSWER_PLACEHOLDER } from "../src/core/board.ts";
 import { readEvents } from "../src/core/events.ts";
 import { clearTree, deleteTree, extendedPath, plainPath, stayedWarning } from "../src/core/rmtree.ts";
+import { gitWith } from "./git.ts";
+import { LIMIT } from "./wait.ts";
 
 const WIN = process.platform === "win32";
 const root = mkdtempSync(join(tmpdir(), "vixtab-rmtree-"));
@@ -133,7 +135,7 @@ describe("clearTree / deleteTree", () => {
     expect(text).toContain(r.stuck[0].code);
     expect(text).toContain("Fix it.");
     expect(clearTree(dir).gone).toBe(true);
-  }, 60_000);
+  }, LIMIT);
 });
 
 // ── CLI: ticket done / release / worktree prune, in a throwaway repository ─────────────────────────────────────────────
@@ -152,11 +154,7 @@ const sh = (cmd: string[], cwd: string) => {
   const r = Bun.spawnSync(cmd, { cwd, env, stdout: "pipe", stderr: "pipe" });
   return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
 };
-const git = (cwd: string, ...a: string[]) => {
-  const r = sh(["git", ...a], cwd);
-  if (r.code !== 0) throw new Error(`git ${a.join(" ")}: ${r.err}`);
-  return r.out;
-};
+const git = gitWith({ env });
 const vt = (cwd: string, ...a: string[]) => sh([process.execPath, cli, ...a], cwd);
 const ok = (r: { code: number; out: string; err: string }) => {
   if (r.code !== 0) throw new Error(`exit ${r.code}\n${r.out}\n${r.err}`);
@@ -202,7 +200,7 @@ describe("ticket done / release / worktree prune delete the whole worktree folde
     git(P, "push", "-q", "-u", "origin", "main");
     ok(vt(P, "init"));
     for (const t of ["Links", "Deep", "Half removed", "Held", "Release clean", "Release dirty"]) ok(vt(P, "ticket", "new", t));
-  }, 60_000);
+  }, LIMIT);
 
   test("(a) done: node_modules with a link outside — the folder is gone, the link's target keeps its files", () => {
     merged("T-001");
@@ -214,7 +212,7 @@ describe("ticket done / release / worktree prune delete the whole worktree folde
     expect(branchExists("vixtab/T-001")).toBe(false);
     const done = readEvents(H).find((e) => e.type === "done" && e.id === "T-001")!;
     expect(done.leftover).toBeUndefined();
-  }, 120_000);
+  }, LIMIT);
 
   test.if(WIN)("(b) done: a path longer than 260 characters inside the worktree is deleted", () => {
     merged("T-002");
@@ -223,7 +221,7 @@ describe("ticket done / release / worktree prune delete the whole worktree folde
     expect(file.length).toBeGreaterThan(260);
     ok(vt(P, "ticket", "done", "T-002"));
     expect(existsSync(W("T-002"))).toBe(false);
-  }, 120_000);
+  }, LIMIT);
 
   test("(c) git's half remove (the worktree's .git file gone): the rest is deleted, not kept", () => {
     merged("T-003");
@@ -235,7 +233,7 @@ describe("ticket done / release / worktree prune delete the whole worktree folde
     const src = join(import.meta.dir, "..", "src").replace(/\\/g, "/");
     writeFileSync(script, [
       `import { loadConfig } from "${src}/core/config.ts";`,
-      `import { removeWorktree } from "${src}/commands/ticket.ts";`,
+      `import { removeWorktree } from "${src}/core/ticketwt.ts";`,
       `const left = await removeWorktree(loadConfig(), process.argv[2], process.argv[3]);`,
       `console.log("LEFT=" + JSON.stringify(left));`,
     ].join("\n"));
@@ -246,7 +244,7 @@ describe("ticket done / release / worktree prune delete the whole worktree folde
     expect(readFileSync(join(outside, "pkg", "index.js"), "utf8")).toBe("keep\n");
     expect(git(P, "worktree", "list")).not.toContain("wt-T-003");
     expect(branchExists("vixtab/T-003")).toBe(false);
-  }, 120_000);
+  }, LIMIT);
 
   test.if(WIN)("(d) done: a file held open stays — WARNING names it, done exits 0, the event has leftover; prune finishes later", async () => {
     merged("T-004");
@@ -275,7 +273,7 @@ describe("ticket done / release / worktree prune delete the whole worktree folde
     expect(git(P, "worktree", "list")).not.toContain("wt-T-004");
     ok(vt(P, "worktree", "prune"));
     expect(existsSync(W("T-004"))).toBe(false);
-  }, 180_000);
+  }, LIMIT);
 
   test("release of a clean worktree deletes it with its node_modules; one with uncommitted changes stays untouched", () => {
     ok(vt(P, "ticket", "claim", "T-005", "--as", "S-T-005"));
@@ -291,5 +289,5 @@ describe("ticket done / release / worktree prune delete the whole worktree folde
     expect(out).toContain("has unmerged work");
     expect(existsSync(join(W("T-006"), "node_modules", "real", "index.js"))).toBe(true);
     expect(readFileSync(join(W("T-006"), "README.md"), "utf8")).toBe("# Changed\n");
-  }, 120_000);
+  }, LIMIT);
 });

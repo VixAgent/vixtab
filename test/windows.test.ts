@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { reusedPid } from "../src/core/bridge.ts";
+import { LIMIT } from "./wait.ts";
 
 test("a registration older than its pid's process is a reused pid", () => {
   const at = "2026-11-20T10:00:00.000Z", t = Date.parse(at);
@@ -85,7 +86,7 @@ for (const l of ["TS-T-001", "TS-T-003", "TS-T-004", "TS-T-009", "auto-name-1"])
   const labels = await run([script]);
   expect(labels.trim().split(/\r?\n/)).toEqual([`TS-T-001 ${process.pid}`, `TS-T-003 ${host.pid}`, `TS-T-004 ${host.pid}`, `TS-T-009 ${stale}`, "auto-name-1"]); // the label it was opened with wins over the registry name
   expect(readdirSync(join(cache, "commands"))).toEqual([]); // nothing was asked
-}, 60_000);
+}, LIMIT);
 
 test("the ancestor chain of a process, from its parent up", async () => {
   const p = sleeper();

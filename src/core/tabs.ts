@@ -1,13 +1,14 @@
 // The tabs overview: every Claude Code tab on this machine grouped by the VS Code window it runs in, and the history of the tabs
 // VixTab opened and that have closed since. The history is an append-only log, ~/.cache/vixtab/tabs.jsonl, written by
 // `session open`, `session close` and by the overview itself when a tab it saw disappears ("gone"). Never inside a repository.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Row } from "./board.ts";
 import { isLegacy, readBoard } from "./boardstore.ts";
 import { CACHE } from "./bridge.ts";
 import { type Config, isId, labelName, loadConfig } from "./config.ts";
-import { fmtMB, norm } from "./util.ts";
+import { clock, fmtDuration } from "./format.ts";
+import { fmtMB, norm, sameLabel, writeAtomic } from "./util.ts";
 
 export const tabLogFile = () => join(CACHE, "tabs.jsonl");
 export const LOG_MAX = 500;
@@ -66,10 +67,7 @@ export function logTab(e: TabEvent, file = tabLogFile()): void {
     appendFileSync(file, JSON.stringify(e) + "\n");
     if (statSync(file).size < 65536) return;
     const lines = readFileSync(file, "utf8").split("\n").filter((l) => l.trim());
-    if (lines.length > LOG_MAX + 100) {
-      writeFileSync(`${file}.tmp`, trimLog(lines).join("\n") + "\n");
-      renameSync(`${file}.tmp`, file);
-    }
+    if (lines.length > LOG_MAX + 100) writeAtomic(file, trimLog(lines).join("\n") + "\n");
   } catch {} // the history is a convenience: never fail a tab action over it
 }
 
@@ -89,7 +87,7 @@ export function latestEnds(events: TabEvent[]): Map<string, Extract<TabEvent, { 
 export function openTabByLabel(events: TabEvent[], label: string) {
   const ends = latestEnds(events);
   const open = (o: { sessionId: string; at: number }) => (ends.get(o.sessionId)?.at ?? -1) < o.at;
-  return [...latestOpens(events).values()].filter((o) => o.label === label && open(o)).sort((a, b) => b.at - a.at)[0] ?? null;
+  return [...latestOpens(events).values()].filter((o) => sameLabel(o.label, label) && open(o)).sort((a, b) => b.at - a.at)[0] ?? null;
 }
 
 export type ClosedTab = {
@@ -301,19 +299,6 @@ export function parseCodeStatus(text: string): Map<number, number> {
 }
 
 // ── Text form ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
-export function fmtDuration(ms: number): string {
-  const s = Math.max(0, Math.round(ms / 1000));
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ${String(m % 60).padStart(2, "0")}m`;
-  return `${Math.floor(h / 24)}d ${h % 24}h`;
-}
-export const clock = (t: number) => {
-  const d = new Date(t), p = (x: number) => String(x).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
-};
 /** "⏳ DOING (T-006)" → "⏳ DOING". */
 export const shortStatus = (s: string) => s.replace(/\s*\(.*\)\s*$/, "");
 

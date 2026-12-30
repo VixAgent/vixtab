@@ -1,13 +1,15 @@
 // The board's text: README.md holds the ticket table, <id>-<slug>.md holds each ticket (where they live: boardstore.ts).
 import BOARD_TEMPLATE from "../../templates/board-readme.md" with { type: "text" };
 import TICKET_TEMPLATE from "../../templates/ticket.md" with { type: "text" };
-import { type Args, has, str } from "./args.ts";
+import { type Args, str } from "./args.ts";
 import { type Config, idPattern } from "./config.ts";
 import { fail, today } from "./util.ts";
 
 export const STATUS = {
   todo: "☐ TODO",
   doing: (who: string) => `⏳ DOING (${who})`,
+  handedOver: (who: string) => `⏳ HANDED OVER (${who})`,
+  returned: (who: string) => `⏳ RETURNED (${who})`,
   ask: (who: string) => `❓ ASK (${who})`,
   done: (who: string) => `✅ DONE (${who})`,
 };
@@ -94,11 +96,10 @@ export const isModelName = (m: string) => m.length <= 100 && /^[A-Za-z0-9][\w.:\
 /** undefined for the default ("—", "-", "default" or nothing), else the model. */
 export const modelOrDefault = (m: string | undefined) => (!m || /^(—|-|default)$/i.test(m) ? undefined : m);
 
-/** The value of --model as given ("default" included), undefined without the flag; exits on a missing or odd value. */
+/** The value of --model as given ("default" included), undefined without the flag; exits on an odd value. */
 export function modelArg(a: Args): string | undefined {
-  if (!has(a, "model")) return undefined;
-  const m = str(a, "model") ?? fail("--model needs a value: an alias (sonnet, opus, haiku) or a model id (claude-sonnet-5-5)", 2);
-  return isModelName(m) ? m : fail(`--model: not a model name: ${m}`, 2);
+  const m = str(a, "model");
+  return m === undefined || isModelName(m) ? m : fail(`--model: not a model name (an alias such as sonnet, opus, haiku, or an id such as claude-sonnet-5-5): ${m}`, 2);
 }
 
 /** The ticket's "- **Model:** …" line, or undefined for the default. */

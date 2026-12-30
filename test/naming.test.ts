@@ -6,10 +6,16 @@ import { join } from "node:path";
 import { addRow, parseRows, setRowStatus } from "../src/core/board.ts";
 import { type Config, compareIds, folderPrefix, isId, isOwnId, labelName, loadConfig, sessionLabel, ticketNumber } from "../src/core/config.ts";
 import { VixError } from "../src/core/util.ts";
+import { LIMIT } from "./wait.ts";
 
 const root = mkdtempSync(join(tmpdir(), "vixtab-naming-"));
-afterAll(() => rmSync(root, { recursive: true, force: true }));
-for (const k of ["VIXTAB_REPO", "VIXTAB_HOME", "VIXTAB_MAX_RAM", "VIXTAB_MIN_FREE_RAM_MB", "VIXTAB_SESSION_PREFIX"]) delete process.env[k];
+/** What would win over the config of these projects; the test files after this one in the same process have it back. */
+const saved = ["VIXTAB_REPO", "VIXTAB_HOME", "VIXTAB_MAX_RAM", "VIXTAB_MIN_FREE_RAM_MB", "VIXTAB_SESSION_PREFIX"].map((k) => [k, process.env[k]] as const);
+for (const [k] of saved) delete process.env[k];
+afterAll(() => {
+  for (const [k, v] of saved) if (v !== undefined) process.env[k] = v;
+  rmSync(root, { recursive: true, force: true });
+});
 
 /** A git repository in <root>/<name> with an optional vixtab.config.json. */
 function repo(name: string, config?: object): string {
@@ -83,7 +89,7 @@ describe("session prefix", () => {
       code = e instanceof VixError ? e.code : -1;
     }
     expect(code).toBe(2);
-  });
+  }, LIMIT);
 });
 
 describe("RAM gate", () => {
@@ -92,11 +98,11 @@ describe("RAM gate", () => {
     const s = loadConfig(repo("ram-default")).sessions;
     expect(s.maxRam).toBe(0.92);
     expect(s.minFreeRamMB).toBe(Math.round(totalMB * 0.08));
-  });
+  }, LIMIT);
   test("maxRam as a share or a percent; an explicit minFreeRamMB replaces it", () => {
     expect(loadConfig(repo("ram-share", { sessions: { maxRam: 0.9 } })).sessions.minFreeRamMB).toBe(Math.round(totalMB * 0.1));
     expect(loadConfig(repo("ram-percent", { sessions: { maxRam: 90 } })).sessions.maxRam).toBe(0.9);
     const s = loadConfig(repo("ram-fixed", { sessions: { minFreeRamMB: 8192 } })).sessions;
     expect(s).toMatchObject({ minFreeRamMB: 8192, maxRam: null });
-  });
+  }, LIMIT);
 });

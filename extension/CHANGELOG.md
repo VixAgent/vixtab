@@ -1,5 +1,84 @@
 # Changelog
 
+## 1.1.0 — 2026-12-30
+
+The first published 1.x release: it includes everything of 1.0.0 to 1.0.3 below, which were never released on their own.
+
+- **Tickets that came back from the merge.** When the CLI's new merge worker returns a ticket (a red test, a conflict, a timeout),
+  a notification says why, with *Open session* (or *Open ticket*) and *Show output*; one window shows it, once.
+- **Status bar:** a ticket in line shows its place and the time left (`T-051 wait-batch 2nd 4m`), the summary how many wait
+  (`5 running ●●●○○ · 1 in line · next T-051 in 2m`); the tests of a batch belong to each of its tickets.
+- **Timeline and panel:** markers where a ticket was handed over (`⇢`) and came back (`↩`), the wait for the batch before it, and
+  the board's new states ⏳ HANDED OVER and ⏳ RETURNED.
+- **Heavy runs wait less on a full machine.** The CLI also lets a run in when what it took before fits into what is left, not only below a
+  fixed share of the memory. `maxCommit: 92` is read as 92 % now, as `0.92` is; it had turned that check off.
+- The CLI of this version: a session hands its finished ticket over and ends; one worker tests everything handed over once, in
+  every project and without a setting, pushes it together and returns only the ticket that made a test red. **After the
+  update** `setup` runs in a clean checkout for every commit under test, so it should be able to run again in the same folder,
+  and a test step below a type check should say `"after": []`. See the
+  [CHANGELOG](https://github.com/VixAgent/vixtab/blob/main/CHANGELOG.md).
+- **`vixtab test` says when it waits for a heavy slot.** The status bar and the Timeline show `wait-slot` with the reason
+  instead of a step that runs longer than usual.
+- **A ticket whose tests ran out of memory comes back as that.** The notification names the memory cap, the peak and the
+  setting that raises it, instead of a red test.
+
+### Fixed
+
+- A tab that VixTab opens on a busy machine no longer comes up as an empty conversation without its label. Should Claude Code still open one
+  instead of the session, VixTab closes that tab.
+- Windows: a ticket window opens when both VS Code and the project lie in a folder with a space in its name, as under `C:\Users\First Last`.
+
+### Security
+
+- Opening a repository could start programs and apply settings that only the repository's content brought in. The extension and its `vixtab` now start only what your
+  `PATH` names, stay off in a folder that you have not trusted, and take *Usage Limit* and *Skills Scope* from your user settings only.
+
+## 1.0.3 — 2026-12-26
+
+- The CLI of this version, fixes for Windows: a hidden browser that renders in software no longer stands still when its run is
+  placed in the second processor group (machines with more than 64 logical CPUs), and a command line of more than about 8 190
+  characters reaches Git Bash whole, where the end of a long test list was dropped before. See the
+  [CHANGELOG](https://github.com/VixAgent/vixtab/blob/main/CHANGELOG.md).
+
+## 1.0.2 — 2026-12-25
+
+- **Timeline: tests red on `main`.** A `!` on a ticket's row marks a test the verification of `main` found broken by its
+  commit, a `✓` the merge that made it green again; without a ticket they are on the verification's own row.
+- The CLI of this version: the whole suite runs on `main` in the background after merges and names the commit that broke a test,
+  waiting runs take turns across projects, the test cache keeps every record still in use, unknown options are refused, and
+  background work no longer opens console windows on Windows. See the
+  [CHANGELOG](https://github.com/VixAgent/vixtab/blob/main/CHANGELOG.md).
+
+## 1.0.1 — 2026-12-24
+
+- **Status bar with many tabs.** The running operations of the active tab's ticket come first, marked `▸`; past **VixTab:
+  Status Bar Max Items** (3) the bar shows that one and a summary (`5 running ●●●○○ · next T-051 in 2m`); the tooltip
+  lists all.
+- The CLI of this version: `"split": "auto"` and `vixtab test --stats` / `--suggest-deps`, a ready `tests` step written by
+  `vixtab init`, stricter checks that a merge pushes exactly what it tested, and every processor group counted on Windows
+  machines with more than 64 CPUs. See the [CHANGELOG](https://github.com/VixAgent/vixtab/blob/main/CHANGELOG.md).
+
+## 1.0.0 — 2026-12-23
+
+- **Timeline of the ticket tabs.** A new **Timeline** view under the VixTab tree, and **VixTab: Open Timeline** for a wide
+  editor tab: one Gantt row per ticket tab with its work, questions, each merge's phases (`wait-slot`, `tests-pre` and its
+  test steps, `wait-lock`, `tests-locked`, `push`), heavy runs and gate waits, failures outlined in red, running phases
+  growing to now with % and eta, plus a `merge-main lock` row and a `heavy slots (machine)` band. **Rows / Columns** puts
+  one ticket per row or per column (remembered per workspace; setting `vixtab.timeline.orientation`). Ranges 1h, 6h, 24h,
+  all; zoom; a click on a row shows that ticket's tab.
+- **Running merges in the status bar** (`T-035 tests-pre 42% · T-036 wait-lock 2nd`, one line each in the tooltip), in ticket
+  windows too; **VixTab: Show progress** prints `vixtab progress`.
+- A test step's file count and % in the status bar and its tooltip move file by file as the files run (the CLI's change).
+- **Progress as bars:** a compact bar per running operation in the status bar (`T-050 ●●●○○ 58% 3m · T-051 wait-lock
+  2nd`; bars in the tooltip, one per part of a split step) and a *Running now* strip of bars on top of the Timeline view.
+- **Tabs restored as forks are still found.** After a VS Code restart Claude Code restores each tab as `<label> (fork)`; the
+  extension and the CLI treat it as the same label.
+- The CLI of this version: `vixtab test` runs only the tests whose inputs changed, with parallel steps and `split` (a step's
+  files dealt into parallel parts by measured time); merges test only what a change needs (`merge.select`), reuse green
+  results, run as a train, warn early about conflicts with merges ahead, and retry once a run red only from timeouts under
+  load (recorded, never hidden); progress for every long wait (`vixtab progress`); heavy slots weighed by CPUs. See the
+  repository's CHANGELOG.
+
 ## 0.12.1 — 2026-12-18
 
 - No change in the extension itself. The CLI of this version: the merge line keeps arrival order up to the last waiter of an

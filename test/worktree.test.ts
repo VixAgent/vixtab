@@ -7,6 +7,8 @@ import { join, resolve } from "node:path";
 import { ANSWER_PLACEHOLDER } from "../src/core/board.ts";
 import { bunCacheDir, packageCacheChecks, rustCheck, tomlStrings, volumeOf } from "../src/core/pkgcache.ts";
 import { norm } from "../src/core/util.ts";
+import { gitWith } from "./git.ts";
+import { LIMIT } from "./wait.ts";
 
 // ── Unit: TOML, volumes, the bun cache lookup, the checks ──────────────────────────────────────────────────────────────
 /** A fake file system for the readers: paths with forward slashes. */
@@ -95,6 +97,10 @@ describe("doctor's package cache check", () => {
     expect(pnpm("/elsewhere/store")[0].fix).toContain("store-dir");
     expect(pnpm("/projects/.pnpm-store")[0].status).toBe("OK");
     expect(pnpm(null)[0].status).toBe("OK");
+    // What the project itself names is read, not asked for.
+    const named = (file: string, text: string) => packageCacheChecks(c, { ...base, read: files({ [norm(join(c.repo, file))]: text }), exists: lock("pnpm-lock.yaml"), pnpmStore: () => null })[0].detail;
+    for (const [file, text] of [[".npmrc", "a=1\n store-dir = /named/store\n"], ["pnpm-workspace.yaml", "packages:\n  - a\nstoreDir: '/named/store' # ours\n"]]) expect(norm(named(file, text))).toContain("/named/store");
+    expect(named(".npmrc", "store-dir=${HOME}/store\n")).toContain("unknown");
     expect(packageCacheChecks(c, { ...base, read: files({}), exists: lock("package-lock.json") })).toEqual([]);
   });
 });
@@ -140,11 +146,7 @@ const sh = (cmd: string[], cwd: string) => {
   const r = Bun.spawnSync(cmd, { cwd, env, stdout: "pipe", stderr: "pipe" });
   return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
 };
-const git = (cwd: string, ...a: string[]) => {
-  const r = sh(["git", ...a], cwd);
-  if (r.code !== 0) throw new Error(`git ${a.join(" ")}: ${r.err}`);
-  return r.out;
-};
+const git = gitWith({ env });
 const vt = (cwd: string, ...a: string[]) => sh([process.execPath, cli, ...a], cwd);
 const ok = (r: { code: number; out: string; err: string }) => {
   if (r.code !== 0) throw new Error(`exit ${r.code}\n${r.out}\n${r.err}`);
@@ -216,7 +218,7 @@ describe("vixtab worktree list / prune", () => {
     put(join(W("T-009"), "node_modules", "pkg", "index.js"));
     put(join(W("T-009"), "stray.txt"));
     put(join(W("T-010"), "node_modules", "pkg", "index.js"));
-  }, 120_000);
+  }, LIMIT);
 
   test("list --json: board status, merged, changes, sizes, build folders, leftovers, total", () => {
     const j = JSON.parse(ok(vt(P, "worktree", "list", "--json")));
@@ -235,7 +237,7 @@ describe("vixtab worktree list / prune", () => {
     const text = ok(vt(P, "worktree", "list"));
     expect(text).toContain("7 worktree(s)");
     expect(text).toContain("4 leftover(s)");
-  }, 60_000);
+  }, LIMIT);
 
   test("doctor reports the leftovers in one line", () => {
     const checks = JSON.parse(vt(P, "doctor", "--headless", "--json").out) as { status: string; name: string; detail: string; fix?: string }[];
@@ -244,7 +246,7 @@ describe("vixtab worktree list / prune", () => {
     expect(line.detail).toContain("7 ticket worktree(s)");
     expect(line.detail).toContain("4 leftover(s): T-001, T-004, T-009, T-010");
     expect(line.fix).toContain("vixtab worktree prune");
-  }, 60_000);
+  }, LIMIT);
 
   test("prune --dry-run lists what would go and deletes nothing", () => {
     const out = ok(vt(P, "worktree", "prune", "--dry-run"));
@@ -252,7 +254,7 @@ describe("vixtab worktree list / prune", () => {
     for (const id of ["T-001", "T-004", "T-009", "T-010"]) expect(out).toContain(`  ${id}  `);
     expect(out).toMatch(/Kept: .*T-002 \(⏳ DOING\).*T-003 \(1 commit\(s\) not on origin\/main\).*T-005 \(uncommitted changes\)/);
     for (const id of ["T-001", "T-002", "T-003", "T-004", "T-005", "T-009", "T-010"]) expect(existsSync(W(id))).toBe(true);
-  }, 60_000);
+  }, LIMIT);
 
   test("prune removes the leftovers, keeps DOING, unmerged and changed worktrees", () => {
     ok(vt(P, "worktree", "prune"));
@@ -266,7 +268,7 @@ describe("vixtab worktree list / prune", () => {
     expect(branchExists("vixtab/T-003")).toBe(true);
     expect(existsSync(join(W("T-003"), "node_modules"))).toBe(true);
     expect(git(P, "worktree", "list")).not.toContain("wt-T-001");
-  }, 120_000);
+  }, LIMIT);
 
   test("prune --build deletes the build folders of the worktrees that stay, never of a DOING ticket", () => {
     const out = ok(vt(P, "worktree", "prune", "--build"));
@@ -276,5 +278,5 @@ describe("vixtab worktree list / prune", () => {
     expect(existsSync(join(W("T-003"), "three.txt"))).toBe(true);
     expect(existsSync(join(W("T-002"), "node_modules"))).toBe(true);
     expect(git(W("T-003"), "status", "--porcelain").trim()).toBe("");
-  }, 120_000);
+  }, LIMIT);
 });

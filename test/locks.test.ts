@@ -67,6 +67,29 @@ describe("queue", () => {
     expect(L.waiters("x")).toEqual([]);
   });
 
+  test("a waiter's ticket says what it claims by now, at the same place in the line; so does a holder's owner.json", () => {
+    const L = fresh(), claim = { needs: { mb: 10 } }, line = L.standInLine("x", "first", claim, 1000), second = L.standInLine("x", "second", {}, 2000);
+    const said = () => L.waiters("x").map((w) => [w.note, w.needs]);
+    claim.needs.mb = 40;
+    line.beat();
+    second.beat();
+    expect(said()).toEqual([["first", { mb: 40 }], ["second", undefined]]);
+    line.remove();
+    second.remove();
+    const hold = L.tryTake("x", "holder", { peaksMB: [10], meter: "m" })!, was = L.owner("x")!;
+    hold.tell({ peaksMB: [40, 50] });
+    expect(L.owner("x")).toEqual({ ...was, peaksMB: [40, 50] });
+    hold.tell({ peaksMB: undefined });
+    expect(L.owner("x")).toEqual({ ...was, peaksMB: undefined });
+    expect(L.tryTake("x", "another")).toBeNull();
+    hold();
+    expect(L.owner("x")).toBeNull();
+    const other = L.tryTake("x", "another")!;
+    hold.tell({ note: "gone" }); // no longer its lock
+    expect(L.owner("x")!.note).toBe("another");
+    other();
+  });
+
   test("the holder's status reaches the waiters", async () => {
     const L = fresh();
     const hold = L.tryTake("x", "open TS-alpha")!;

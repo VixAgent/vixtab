@@ -18,7 +18,7 @@
 // Only processes recorded here are ever stopped: claude by its pid (checked against its start time, so a reused pid is never
 // touched) and what it started through its group — the process group it leads on Linux, a job object on Windows.
 // (headless.ts holds the checks of doctor/status --headless.)
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
 import { join } from "node:path";
 import { platform } from "../platform/index.ts";
@@ -27,12 +27,15 @@ import type { Config } from "./config.ts";
 import { type EventsHome, emitEvent } from "./events.ts";
 import { gone } from "./locks.ts";
 import { alive } from "./proc.ts";
-import { run as runCmd } from "./run.ts";
+import { overCap } from "./resources.ts";
+import { spawnOwn } from "./program.ts";
+import { endOf, run as runCmd } from "./run.ts";
 import { selfArgv } from "./self.ts";
-import { IS_WIN, fileKey, native, sleep, writeAtomic } from "./util.ts";
+import { IS_WIN, fileKey, native, sleep, tidy, writeAtomic } from "./util.ts";
 
-/** Why a run started: session open --headless, or a resume (ticket answer, session resume, claim --takeover, the usage limit). */
-export type RunWhy = "open" | "answer" | "resume" | "takeover" | "usage";
+/** Why a run started: session open --headless, or a resume (ticket answer, session resume, claim --takeover, the usage limit, a ticket
+ *  that came back from the merge worker). */
+export type RunWhy = "open" | "answer" | "resume" | "takeover" | "usage" | "returned";
 export type RunMeta = {
   name: string; label: string; cwd: string; model: string | null; at: number; host: string;
   maxMinutes: number | null; maxTurns: number | null;
@@ -42,6 +45,8 @@ export type RunMeta = {
   argv: string[];
   /** headless.mem: on Windows the supervisor gives the run's job object this memory limit. */
   memMB?: number | null;
+  /** The name of that cap for Platform.capHit, where argv carries it (Linux). */
+  cap?: string | null;
   /** Where the supervisor appends the run's `exit` event (it reads no config). */
   events?: EventsHome;
   /** Its number among the runs of its name (its folder <home>/headless/<name>/<run>/); set by startRun. */
@@ -59,14 +64,15 @@ export type RunMeta = {
 };
 export type Supervisor = { pid: number; key: number; claude?: number; claudeKey?: number; job?: string; contained?: boolean; startedAt?: number };
 /**
- * exited: claude ended by itself · max-minutes, closed: stopped by VixTab · failed: claude could not start, or stopped at the
+ * exited: claude ended by itself · out-of-memory: so it did, red and without a result line, after the run came up against headless.mem · max-minutes, closed: stopped by VixTab · failed: claude could not start, or stopped at the
  * usage limit once more (with `usage`: "failed usage") · usage: stopped at the usage limit, resumed as run `resumedAs` after
  * it reset · lost: the supervisor died.
  */
-export type ExitReason = "exited" | "max-minutes" | "closed" | "failed" | "usage" | "lost";
+export type ExitReason = "exited" | "out-of-memory" | "max-minutes" | "closed" | "failed" | "usage" | "lost";
 export type RunResult = { subtype?: string; isError?: boolean; turns?: number; durationMs?: number; costUsd?: number };
 export type RunExit = {
-  code: number; reason: ExitReason; signal?: string | null; at: number; error?: string; result?: RunResult | null;
+  /** memory: a red run came up against headless.mem at some time, which need not be why it ended: the cap, the peak, what raises it. */
+  code: number; reason: ExitReason; signal?: string | null; at: number; error?: string; memory?: string; result?: RunResult | null;
   /** What claude said when it stopped at the usage limit. */
   usage?: string;
   resumedAs?: number;
@@ -82,7 +88,7 @@ export type Run = {
   waiting: boolean;
   /** The question the session asked during this run (vixtab ticket ask), if it did. */
   asked: Asked | null;
-  /** starting · running · waiting (usage limit) · exited <code> · stopped (max-minutes) · closed · failed · failed usage · lost */
+  /** starting · running · waiting (usage limit) · exited <code> · out-of-memory · stopped (max-minutes) · closed · failed · failed usage · lost */
   state: string;
 };
 
@@ -306,25 +312,14 @@ export function startRun(c: Config, meta: RunMeta, prompt: string): { dir: strin
   meta.run = n;
   for (const k of runNumbers(home)) {
     if (k > n - KEEP_RUNS || readRun(join(home, String(k)))?.alive) continue;
-    try {
-      rmSync(join(home, String(k)), { recursive: true, force: true });
-    } catch {} // Windows: a file still open; removed with a later run
+    tidy(join(home, String(k)), { recursive: true }); // Windows: a file still open; removed with a later run
   }
   writeFileSync(join(dir, "prompt.txt"), prompt);
   writeAtomic(join(dir, "run.json"), JSON.stringify(meta, null, 2));
-  const p = Bun.spawn([...selfArgv(), "session", "_run", dir], {
-    // Never the worktree: Windows cannot delete a folder that is a process's current folder (ticket done removes it).
-    cwd: dir,
-    // This process's environment as it is now (VIXTAB_CLAUDE_BIN for a resume…): without `env`, Bun passes the one it started with.
-    env: { ...process.env } as Record<string, string>,
-    stdin: "ignore",
-    stdout: "ignore",
-    stderr: Bun.file(join(dir, "supervisor.log")),
-    detached: true,
-    windowsHide: true,
-  });
-  p.unref();
-  return { dir, supervisor: p.pid, run: n };
+  // In the run's folder, never the worktree: Windows cannot delete a folder that is a process's current folder (ticket done
+  // removes it). With this process's environment as it is now (VIXTAB_CLAUDE_BIN for a resume…).
+  const supervisor = platform.startBackground([...selfArgv(), "session", "_run", dir], { cwd: dir, env: process.env, stderr: join(dir, "supervisor.log") });
+  return { dir, supervisor, run: n };
 }
 
 /** Wait until the run has its session id, has ended, or `ms` passed. `supervisor`: its pid, known before it writes anything. */
@@ -358,7 +353,7 @@ function recordExit(dir: string, meta: RunMeta, e: RunExit): RunExit {
     const sid = readText(join(dir, "session_id")) || meta.sessionId;
     emitEvent(meta.events, "exit", meta.name, {
       code: e.code, reason: e.reason, label: meta.label, session_id: sid, pid: Number(readText(join(dir, "pid"))) || undefined, run: meta.run,
-      ...(e.usage ? { usage: e.usage } : {}),
+      ...(e.usage ? { usage: e.usage } : {}), ...(e.memory ? { memory: e.memory } : {}),
     });
   }
   return e;
@@ -387,7 +382,7 @@ export async function supervise(dir: string, hooks: SuperviseHooks = {}): Promis
   save();
   let p: Bun.Subprocess<"pipe", "ignore", "ignore">;
   try {
-    p = Bun.spawn(meta.argv, {
+    p = spawnOwn(meta.argv, {
       cwd: native(meta.cwd),
       // Not the caller's Claude session variables: inherited, they make the CLI act as its child. VIXTAB_HEADLESS=1 tells the
       // session (the vixtab-ticket skill) that nobody watches it: a question ends the run, and the answer resumes it.
@@ -406,6 +401,7 @@ export async function supervise(dir: string, hooks: SuperviseHooks = {}): Promis
     finish({ code: 127, reason: "failed", error: (e as Error).message });
     return 1;
   }
+  const end = endOf(p, meta.argv);
   const job = `Local\\vixtab-headless-${process.pid}-${p.pid}`;
   Object.assign(me, { claude: p.pid, claudeKey: platform.startKey(p.pid), job, contained: platform.contain(p.pid, job, meta.memMB), startedAt: Date.now() });
   save();
@@ -452,7 +448,8 @@ export async function supervise(dir: string, hooks: SuperviseHooks = {}): Promis
   // Whatever the run left behind (a dev server, a watcher) stops with it.
   platform.stopGroup(p.pid, job, true);
   const signal = p.signalCode ? String(p.signalCode) : null;
-  const code = p.exitCode ?? 128 + ((signal && (constants.signals as Record<string, number>)[signal]) || 0);
+  const { code: own, said } = await end, code = p.exitCode === null ? 128 + ((signal && (constants.signals as Record<string, number>)[signal]) || 0) : own;
+  if (said) console.error(said); // supervisor.log
   const tail = slice(stream, 65_536, true), result = lastResult(tail);
   // Stopped at the usage limit (only a claude that ended by itself): wait for the reset and resume, once per chain.
   const usage = reason ? null : usageStop(tail, slice(join(dir, "stderr.log"), 8192, true));
@@ -473,13 +470,15 @@ export async function supervise(dir: string, hooks: SuperviseHooks = {}): Promis
     } catch (e) {
       out = { error: (e as Error).message };
     }
-    rmSync(join(dir, "waiting"), { force: true });
+    tidy(join(dir, "waiting"));
     if ("resumedAs" in out) finish({ code, reason: "usage", signal, usage: usage.text, resumedAs: out.resumedAs, result });
     else if ("stopped" in out) finish({ code, reason: "closed", signal, usage: usage.text, result });
     else finish({ code, reason: "failed", signal, usage: usage.text, error: `stopped at the usage limit, and the resume did not start: ${out.error}`, result });
     return 0;
   }
-  finish({ code, reason: reason ?? "exited", signal, result });
+  const memory = code && !reason && meta.memMB ? await overCap(meta.cap ?? job, meta.memMB, "headless.mem in vixtab.config.json") : null;
+  if (memory) console.error(`during the run it ${memory}`); // supervisor.log
+  finish({ code, reason: reason ?? (memory && !result ? "out-of-memory" : "exited"), signal, result, ...(memory ? { memory: `during the run it ${memory}` } : {}) });
   return 0;
 }
 
@@ -512,8 +511,8 @@ export async function stopRun(r: Run, waitMs = 30_000): Promise<RunExit | null> 
 }
 
 /**
- * "exit <name> <code>[ <how>]" of the listed names whose last run has ended (<how>: max-minutes, closed, failed, failed usage,
- * lost; nothing for a run that ended by itself); `key` = the same with when it ended (once per run).
+ * "exit <name> <code>[ <how>]" of the listed names whose last run has ended (<how>: out-of-memory, max-minutes, closed, failed,
+ * failed usage, lost; nothing for a run that ended by itself); `key` = the same with when it ended (once per run).
  */
 export function exitEvents(c: Config, names: string[]): { key: string; line: string }[] {
   return names.flatMap((n) => {

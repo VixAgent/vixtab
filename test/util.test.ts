@@ -4,9 +4,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "../src/core/args.ts";
 import { Locks } from "../src/core/locks.ts";
-import { isInside, isReservedName, parseSizeMB, samePath, slugify } from "../src/core/util.ts";
+import { isInside, isReservedName, parseSizeMB, sameLabel, samePath, slugify } from "../src/core/util.ts";
 
 describe("util", () => {
+  test("sameLabel accepts (fork) suffixes only", () => {
+    expect(sameLabel("VE-T-035", "VE-T-035")).toBe(true);
+    expect(sameLabel("VE-T-035 (fork)", "VE-T-035")).toBe(true);
+    expect(sameLabel("VE-T-035 (fork) (fork)", "VE-T-035")).toBe(true);
+    expect(sameLabel("VE-T-0351", "VE-T-035")).toBe(false);
+    expect(sameLabel("VE-T-035 (fork)x", "VE-T-035")).toBe(false);
+    expect(sameLabel("VE-T-035 (fork) VE", "VE-T-035")).toBe(false);
+    expect(sameLabel("VE-T-03", "VE-T-035")).toBe(false);
+    expect(sameLabel(null, "VE-T-035")).toBe(false);
+    expect(sameLabel("VE-T-035 (fork)", "VE-T-035 (fork)")).toBe(true);
+  });
   test("parseSizeMB", () => {
     expect(parseSizeMB("6G", 0)).toBe(6144);
     expect(parseSizeMB("512M", 0)).toBe(512);
@@ -39,7 +50,7 @@ describe("util", () => {
     expect(slugify("Add a crêpes recipe!")).toBe("add-a-crepes-recipe");
   });
   test("parseArgs", () => {
-    const a = parseArgs(["open", "T-1", "--cwd", "/x", "--focus", "--prompt=hi", "--", "a", "--b"], ["cwd"]);
+    const a = parseArgs(["open", "T-1", "--cwd", "/x", "--focus", "--prompt=hi", "--", "a", "--b"], "--cwd <folder> --focus --prompt <text>");
     expect(a._).toEqual(["open", "T-1"]);
     expect(a.flags).toEqual({ cwd: "/x", focus: true, prompt: "hi" });
     expect(a.rest).toEqual(["a", "--b"]);

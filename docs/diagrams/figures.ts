@@ -94,7 +94,7 @@ export function hero(theme: Theme) {
   ], { title: "VS Code — your-repo" });
   const notes: [number, number, string, string][] = [
     [330, 475, "fresh session, own column,", "own git worktree and branch"],
-    [690, 691, "merges queue up; tests run", "after the rebase, red never lands"],
+    [690, 691, "finished work is tested together,", "once; red never lands"],
     [1050, 909, "done: processes stopped,", "worktree removed, tab closed"],
   ];
   for (const [x, to, a, b] of notes) {
@@ -143,7 +143,7 @@ export function lifecycle(theme: Theme) {
   const s = new Sketch(1280, 410, theme);
   s.text(640, 46, "The life of a ticket", 30, { anchor: "middle" });
   const y = 230, h = 64;
-  const st: [number, string, Hue][] = [[40, "TODO", "gray"], [330, "DOING", "blue"], [650, "MERGE", "purple"], [1000, "DONE", "green"]];
+  const st: [number, string, Hue][] = [[40, "TODO", "gray"], [330, "DOING", "blue"], [650, "HANDED OVER", "purple"], [1000, "DONE", "green"]];
   for (const [x, label, hue] of st) {
     s.box(x, y, 220, h, { hue, fill: true, r: 14, width: 2.2 });
     s.text(x + 110, y + 42, label, 26, { anchor: "middle", hue });
@@ -156,10 +156,10 @@ export function lifecycle(theme: Theme) {
   s.text(150, y + 126, "lock · worktree · branch", 16, { anchor: "middle", muted: true });
   s.text(440, y + 104, "work in the worktree,", 17, { anchor: "middle" });
   s.text(440, y + 126, "commit only your files", 16, { anchor: "middle", muted: true });
-  s.text(760, y + 104, "fetch · rebase · tests", 17, { anchor: "middle" });
-  s.text(760, y + 126, "· push to main", 16, { anchor: "middle", muted: true });
-  s.text(1110, y + 104, "answer · stop processes", 17, { anchor: "middle" });
-  s.text(1110, y + 126, "· remove the worktree", 16, { anchor: "middle", muted: true });
+  s.text(760, y + 104, "tested with the others,", 17, { anchor: "middle" });
+  s.text(760, y + 126, "once, then pushed to main", 16, { anchor: "middle", muted: true });
+  s.text(1110, y + 104, "on main,", 17, { anchor: "middle" });
+  s.text(1110, y + 126, "its worktree removed", 16, { anchor: "middle", muted: true });
   // ask / answer
   s.box(330, 92, 220, 56, { hue: "yellow", fill: true, r: 14, width: 2 });
   s.text(440, 128, "ASK", 24, { anchor: "middle", hue: "yellow" });
@@ -169,16 +169,16 @@ export function lifecycle(theme: Theme) {
   s.text(492, 196, "answer", 16, { muted: true });
   // red tests loop back
   s.arrow(700, y - 6, 520, y - 6, { hue: "red", width: 2, bend: 46 });
-  s.text(596, 182, "tests red: nothing pushed", 16, { hue: "red" });
+  s.text(596, 182, "RETURNED: red tests or a conflict", 16, { hue: "red" });
   // release
   s.arrow(360, y + h + 6, 230, y + h + 6, { hue: "gray", width: 1.8, bend: -30, dash: true });
   s.text(296, y + h + 58, "release", 16, { anchor: "middle", muted: true });
-  return s.svg("Ticket lifecycle: TODO, claim, DOING, ask and answer, merge queue with tests, DONE");
+  return s.svg("Ticket lifecycle: TODO, claim, DOING, ask and answer, HANDED OVER to the merge worker, returned when red, DONE");
 }
 
 export function mergeQueue(theme: Theme) {
   const s = new Sketch(1280, 470, theme);
-  s.text(640, 46, "Parallel work, one merge at a time", 30, { anchor: "middle" });
+  s.text(640, 46, "Parallel work, one test run for all of it", 30, { anchor: "middle" });
   const hues: Hue[] = ["blue", "orange", "green", "red"];
   ["T-001", "T-002", "T-003", "T-004"].forEach((id, i) => {
     const y = 96 + i * 76;
@@ -186,24 +186,23 @@ export function mergeQueue(theme: Theme) {
     s.text(125, y + 34, id, 20, { anchor: "middle", hue: hues[i] });
     s.arrow(216, y + 26, 388, 236, { width: 1.8, bend: (i - 1.5) * -18 });
   });
-  s.box(396, 120, 260, 236, { hue: "purple", fill: true, r: 16, width: 2.4 });
-  s.text(526, 156, "merge-main lock", 21, { anchor: "middle", hue: "purple" });
-  ["1  fetch main", "2  rebase the ticket branch", "3  run the tests", "4  push", "5  mark it done on the board"].forEach((t, i) => s.text(420, 196 + i * 32, t, 17));
-  s.arrow(662, 238, 742, 238, { width: 2.2 });
-  s.line(760, 238, 1230, 238, { width: 2.6 });
+  s.text(300, 92, "hand over", 16, { anchor: "middle", muted: true });
+  s.box(396, 120, 280, 236, { hue: "purple", fill: true, r: 16, width: 2.4 });
+  s.text(536, 156, "merge worker", 21, { anchor: "middle", hue: "purple" });
+  ["1  put them on top of main", "2  test them once, together", "3  red: find its ticket,", "    the others go on", "4  push, mark them done"].forEach((t, i) => s.text(420, 196 + i * 32, t, 17));
+  s.arrow(682, 238, 762, 238, { width: 2.2 });
+  s.line(780, 238, 1230, 238, { width: 2.6 });
   s.text(1234, 228, "main", 18, { anchor: "end" });
-  [["T-002", "orange"], ["T-001", "blue"], ["T-003", "green"]].forEach(([id, hue], i) => {
-    const x = 800 + i * 120;
+  [["T-001", "blue"], ["T-002", "orange"], ["T-003", "green"]].forEach(([id, hue], i) => {
+    const x = 850 + i * 84;
     s.ellipse(x, 238, 30, 30, { hue: hue as Hue, fill: true, width: 2 });
     s.text(x, 284, id, 17, { anchor: "middle", hue: hue as Hue });
   });
-  s.ellipse(1160, 160, 30, 30, { hue: "red", fill: true, dash: true, width: 1.8 });
-  s.cross(1160, 160, 12);
-  s.text(1160, 118, "T-004: tests red,", 16, { anchor: "middle", hue: "red" });
-  s.text(1160, 138, "not pushed", 16, { anchor: "middle", hue: "red" });
-  s.text(640, 410, "The board says done only after the push, and board edits never conflict with each other.", 18, { anchor: "middle", muted: true });
-  s.text(640, 436, "Two tickets changed the same file? \"vixtab wait\" tells the later one to rebase and re-test.", 18, { anchor: "middle", muted: true });
-  return s.svg("Four tickets merge through one lock: fetch, rebase, tests, push, status; red tests never land");
+  s.text(934, 198, "one push", 16, { anchor: "middle", muted: true });
+  s.arrow(500, 362, 218, 358, { hue: "red", width: 2, bend: -44 });
+  s.text(506, 392, "T-004 comes back with its red test", 16, { hue: "red" });
+  s.text(640, 440, "What is handed over while a batch is tested is the next batch.", 18, { anchor: "middle", muted: true });
+  return s.svg("Four tickets handed over to the merge worker: put on main together, tested once, pushed together; the one with a red test comes back");
 }
 
 export function gates(theme: Theme) {
@@ -263,7 +262,7 @@ export function architecture(theme: Theme) {
   // CLI with shared core
   s.box(40, 250, 760, 190, { hue: "blue", fill: true, r: 16, width: 2.4 });
   s.text(420, 280, "vixtab CLI — one program, shared core", 21, { anchor: "middle", hue: "blue" });
-  ["board", "locks", "merge queue", "gates", "waiter", "sessions", "bridge"].forEach((m, i) => {
+  ["board", "locks", "merge worker", "gates", "waiter", "sessions", "bridge"].forEach((m, i) => {
     const x = 62 + (i % 4) * 182, y = 300 + Math.floor(i / 4) * 64;
     s.box(x, y, 164, 46, { hue: "ink", fill: "paper", r: 8, width: 1.4 });
     s.text(x + 82, y + 30, m, 17, { anchor: "middle" });

@@ -1,13 +1,14 @@
 // File-command bridge to the VixTab VS Code extension. The extension registers its window in ~/.cache/vixtab/windows/<pid>.json
 // (pid = its extension host) and executes commands written to ~/.cache/vixtab/commands/<pid>-<id>.cmd.json, answering in
 // <pid>-<id>.result.json. Only the window whose pid is in the file name acts, so tabs open in the window you are working in.
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { platform } from "../platform/index.ts";
 import { registry } from "./claude.ts";
 import { alive } from "./proc.ts";
+import { which } from "./program.ts";
 import { run } from "./run.ts";
-import { HOME, IS_WIN, fail, isInside, norm, samePath, sleep, writeAtomic } from "./util.ts";
+import { HOME, fail, isInside, norm, sameLabel, samePath, sleep, tidy, writeAtomic } from "./util.ts";
 
 /** The extension's Marketplace ID. Up to 0.6.0 it was LEGACY_EXTENSION_ID; setup and the extension itself remove that one. */
 export const EXTENSION_ID = "vixagent.vixtab";
@@ -199,9 +200,9 @@ export async function windowTabs(win: number): Promise<Census> {
 /** Claude tabs in a window (-1 = it does not answer). */
 export const claudeTabCount = async (win: number) => (await windowTabs(win)).n;
 
-/** Windows (any kind) that show a Claude tab with exactly this label, from the census: no window is asked. */
+/** Windows (any kind) that show a Claude tab with this label (or with " (fork)" suffixes), from the census: no window is asked. */
 export async function windowsWithLabel(label: string): Promise<number[]> {
-  return [...census()].filter(([, t]) => t.labels.includes(label)).map(([pid]) => pid);
+  return [...census()].filter(([, t]) => t.labels.some((l) => sameLabel(l, label))).map(([pid]) => pid);
 }
 
 export const ticketWindowTitle = (project: string, n: number) => `[${project}] VixTab tickets ${n} — \${activeEditorShort}`;
@@ -226,8 +227,8 @@ export async function openTicketWindow(repo: string, waitMs = 60_000): Promise<n
   while (existsSync(join(dir, `${project}-tickets-${n}.code-workspace`)) || existsSync(join(dir, `tickets-${n}.code-workspace`))) n++;
   const file = join(dir, `${project}-tickets-${n}.code-workspace`);
   writeFileSync(file, JSON.stringify({ folders: [{ path: "../..", name: project }], settings: { "window.title": ticketWindowTitle(project, n) } }, null, 2) + "\n");
-  const code = Bun.which("code") ?? fail("the `code` command is not on PATH (VS Code: Shell Command: Install 'code' command)", 7);
-  const r = run(IS_WIN ? ["cmd.exe", "/d", "/c", code, "-n", file] : [code, "-n", file]);
+  const code = which("code") ?? fail("the `code` command is not on PATH (VS Code: Shell Command: Install 'code' command)", 7);
+  const r = run([code, "-n", file]);
   if (r.code !== 0) fail(`code -n failed: ${(r.err || r.out).trim()}`, 7);
   for (const t = Date.now(); Date.now() - t < waitMs; await sleep(500)) {
     const w = windows().find((x) => !before.has(x.pid) && x.folders.some((f) => samePath(f, repo)));
@@ -250,23 +251,22 @@ export async function send(action: string, args: Record<string, unknown> = {}, t
   // Results that arrived after their caller gave up.
   for (const f of readdirSync(COMMANDS)) {
     try {
-      if (f.endsWith(".result.json") && Date.now() - statSync(join(COMMANDS, f)).mtimeMs > 600_000) rmSync(join(COMMANDS, f), { force: true });
+      if (f.endsWith(".result.json") && Date.now() - statSync(join(COMMANDS, f)).mtimeMs > 600_000) tidy(join(COMMANDS, f));
     } catch {}
   }
   const id = `${Date.now()}${Math.floor(Math.random() * 1e6)}`;
   const cmd = join(COMMANDS, `${win}-${id}.cmd.json`), result = join(COMMANDS, `${win}-${id}.result.json`);
-  writeFileSync(`${cmd}.tmp`, JSON.stringify({ action, ...args }));
-  renameSync(`${cmd}.tmp`, cmd);
+  writeAtomic(cmd, JSON.stringify({ action, ...args }));
   for (const start = Date.now(); Date.now() - start < timeoutMs; await sleep(100)) {
     if (existsSync(result)) {
       const r = JSON.parse(readFileSync(result, "utf8"));
-      rmSync(result, { force: true });
+      tidy(result);
       noteSilence(win, false);
       if (!r.ok) fail(`VixTab extension: ${r.error}`, 4);
       return r;
     }
   }
-  rmSync(cmd, { force: true });
+  tidy(cmd);
   noteSilence(win, true);
   fail(`timeout: the VixTab extension in window ${win} did not answer (is it installed and enabled there?)`, 4);
 }

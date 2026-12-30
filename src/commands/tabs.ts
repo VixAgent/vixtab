@@ -1,20 +1,21 @@
 // vixtab tabs [--json] [--load] | clear — every Claude Code tab on this machine, by VS Code window, and the tabs VixTab opened
 // that have closed since. The VS Code panel's Tabs section shows the same (it runs `tabs --json` every few seconds: keep it cheap).
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { has, parseArgs } from "../core/args.ts";
+import { type Options, has, parseArgs, specOf } from "../core/args.ts";
 import { CACHE, windows } from "../core/bridge.ts";
 import { registry, type SessionEntry } from "../core/claude.ts";
 import { type Config, loadConfig } from "../core/config.ts";
 import { shownRuns } from "../core/headless-runs.ts";
-import { alive, ancestors } from "../core/proc.ts";
+import { alive } from "../core/proc.ts";
 import { measure } from "../core/resources.ts";
 import {
   buildOverview, type Busiest, emptyState, formatOverview, type Gate, goneEvents, type HeadlessRow, type Load, logTab, parseCodeStatus, projectResolver, readTabLog,
   type Session, type TabState,
 } from "../core/tabs.ts";
+import { spawnOwn, which } from "../core/program.ts";
 import { platform } from "../platform/index.ts";
-import { IS_WIN } from "../core/util.ts";
+import { writeAtomic } from "../core/util.ts";
 import { gate as sessionGate } from "./session.ts";
 
 export const HELP = `vixtab tabs — every Claude Code tab on this machine, by VS Code window
@@ -43,9 +44,7 @@ function readState(): TabState {
 function writeState(s: TabState) {
   try {
     mkdirSync(CACHE, { recursive: true });
-    const tmp = `${stateFile()}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(s));
-    renameSync(tmp, stateFile());
+    writeAtomic(stateFile(), JSON.stringify(s));
   } catch {}
 }
 
@@ -65,9 +64,9 @@ async function measureGate(c: Config | null): Promise<Gate> {
 
 /** Renderer load of each window (extension host pid → load) and the busiest renderer, or null when not measurable here. */
 async function windowLoads(): Promise<{ loads: Map<number, Load>; busiest: Busiest } | null> {
-  const code = Bun.which("code");
+  const code = which("code");
   // Started first: it runs while rendererLoad() samples (both take a few seconds).
-  const p = code ? Bun.spawn(IS_WIN ? ["cmd.exe", "/d", "/c", code, "--status"] : [code, "--status"], { stdout: "pipe", stderr: "ignore", stdin: "ignore" }) : null;
+  const p = code ? spawnOwn([code, "--status"], { stdout: "pipe", stderr: "ignore", stdin: "ignore" }) : null;
   const kill = setTimeout(() => p?.kill(), 20_000);
   try {
     const pct = platform.rendererLoad();
@@ -104,8 +103,8 @@ export async function overview(o: { load?: boolean } = {}) {
     (s) => s.entrypoint === "claude-vscode" && typeof s.sessionId === "string" && typeof s.cwd === "string" && alive(s.pid),
   );
 
-  // pid → window by process ancestry (a tab's CLI descends from its window's extension host). Listing processes takes a second
-  // or two on Windows, so only for tabs not seen before, or when a window registered since.
+  // pid → window by process ancestry (a tab's CLI descends from its window's extension host): looked up only for
+  // tabs not seen before, or when a window registered since.
   const sameWindows = st.windows.length === winPids.length && st.windows.every((p) => winPids.includes(p));
   const known = (s: Session) => {
     const k = st.win[s.pid];
@@ -113,8 +112,8 @@ export async function overview(o: { load?: boolean } = {}) {
   };
   const need = sessions.filter((s) => !known(s));
   if (need.length) {
-    const list = platform.processes();
-    for (const s of need) st.win[s.pid] = { sid: s.sessionId, win: ancestors(s.pid, list).find((p) => winPids.includes(p)) ?? 0 };
+    const parents = platform.parents();
+    for (const s of need) st.win[s.pid] = { sid: s.sessionId, win: platform.ancestorPids(s.pid, parents).find((p) => winPids.includes(p)) ?? 0 };
   }
   st.windows = winPids;
   st.win = Object.fromEntries(sessions.map((s) => [String(s.pid), st.win[s.pid]]));
@@ -144,8 +143,13 @@ export async function overview(o: { load?: boolean } = {}) {
   return view;
 }
 
+export const OPTIONS: Options = {
+  "": "--json --load",
+  clear: "",
+};
+
 export async function tabs(argv: string[]): Promise<void> {
-  const a = parseArgs(argv);
+  const a = parseArgs(argv, specOf(argv, OPTIONS));
   const action = a._[0];
   if (action === "clear") {
     logTab({ ev: "clear", at: Date.now() });

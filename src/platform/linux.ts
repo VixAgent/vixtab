@@ -1,10 +1,16 @@
 // Linux (tested on Ubuntu 24.04/26.04, local VS Code and VS Code Remote SSH).
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, statSync, symlinkSync, unlinkSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, statSync, symlinkSync, unlinkSync } from "node:fs";
+import { cpus } from "node:os";
 import { join } from "node:path";
+import { projectEnv } from "../core/dotenv.ts";
+import { spawnOwn, which } from "../core/program.ts";
 import { run, runInherit } from "../core/run.ts";
 import { HOME } from "../core/util.ts";
-import { type CapHost, type CapMode, type CapPlan, cappedArgv, describeCap, linuxHost, planCap, prepareCgroup, removeCgroup } from "./memcap.ts";
-import type { Platform, Proc } from "./types.ts";
+import {
+  type CapHost, type CapMode, type CapPlan, RUN_PREFIX, SCOPE_PROPERTIES, capIsStrong, cappedArgv, cgroupHit, describeCap, linuxHost, planCap, prepareCgroup, removeCgroup, scopeHit,
+} from "./memcap.ts";
+import { folderByLstat } from "./folder.ts";
+import type { CapHit, Platform, Proc, ProcMem } from "./types.ts";
 
 const meminfo = () => readFileSync("/proc/meminfo", "utf8");
 const field = (t: string, k: string) => Number(new RegExp(`^${k}:\\s+(\\d+)`, "m").exec(t)?.[1] ?? 0);
@@ -18,25 +24,51 @@ function capPlan(mode: CapMode = "auto"): CapPlan {
   return p;
 }
 
-/** The command line of one capped run, and its cgroup to remove afterwards. A cgroup that cannot be set up falls back to prlimit. */
-function cappedRun(cmd: string[], capMB: number, mode: CapMode = "auto", low = true): { argv: string[]; cgroup?: string } {
-  const p = capPlan(mode);
-  if (p.kind !== "cgroup") return { argv: cappedArgv(p, cmd, capMB, undefined, low) };
+/** The file of a wrapper (nice, systemd-run). */
+const found = (name: string) => which(name) ?? name;
+
+let named = 0;
+/** The command line of one capped run and the name of its cap: "cgroup:<folder>", "user:<scope>", "system:<scope>". A cgroup that cannot be set up falls back to prlimit. */
+function cappedRun(cmd: string[], capMB: number, mode: CapMode = "auto", low = true): { argv: string[]; cap: string | null } {
+  const p = capPlan(mode), tag = `${process.pid}-${Date.now().toString(36)}-${++named}`;
+  if (p.kind === "systemd") return { argv: cappedArgv(p, cmd, capMB, `${RUN_PREFIX}${tag}.scope`, low, found), cap: `${p.user ? "user" : "system"}:${RUN_PREFIX}${tag}.scope` };
+  if (p.kind !== "cgroup") return { argv: cappedArgv(p, cmd, capMB, undefined, low, found), cap: null };
   try {
-    const cgroup = prepareCgroup(p, capMB, `${process.pid}-${Date.now().toString(36)}`);
+    const cgroup = prepareCgroup(p, capMB, tag);
     if (p.split) plans.set(mode, { ...p, split: false }); // done once
-    return { argv: cappedArgv(p, cmd, capMB, cgroup, low), cgroup };
+    return { argv: cappedArgv(p, cmd, capMB, cgroup, low, found), cap: `cgroup:${cgroup}` };
   } catch (e) {
     const next: CapPlan = mode === "auto" ? planCap(host!, "prlimit") : { kind: "none", why: "the cgroup could not be set up" };
     console.error(`  vixtab: cannot set up the cgroup cap (${(e as Error).message.split("\n")[0]}); using ${describeCap(next)}`);
-    return { argv: cappedArgv(next, cmd, capMB, undefined, low) };
+    return { argv: cappedArgv(next, cmd, capMB, undefined, low, found), cap: null };
+  }
+}
+
+/** systemd hears of a kill by a file event, right after the kernel: a scope that says nothing of one this long after its command ended has none to tell. */
+const SCOPE_MS = 1000;
+async function hitOfScope(user: boolean, unit: string): Promise<CapHit | null> {
+  const ctl = ["systemctl", ...(user ? ["--user"] : [])];
+  for (const until = Date.now() + SCOPE_MS; ; await Bun.sleep(50)) {
+    const show = run([...ctl, "show", unit, "-p", SCOPE_PROPERTIES.join(",")]).out;
+    // Not ended yet, for systemd: it is about to find out, or something that the command left behind runs on.
+    if (/^ActiveState=(active|deactivating)$/m.test(show) && Date.now() < until) continue;
+    if (/^ActiveState=failed$/m.test(show)) run([...ctl, "reset-failed", unit]); // kept only to be asked
+    return scopeHit(show);
   }
 }
 
 export const linux: Platform = {
   id: "linux",
+  cpuCount: () => cpus().length,
+  cpuGroups: () => null, // every CPU is in os.cpus()
+  enterCpuGroup: () => null,
+  cpuGroupOf: () => null,
+  startGate: () => null,
+  passStartGate: () => false,
+  reachableCpuGroup: () => null,
   claudeBinary: "claude",
   exeSuffix: "",
+  folder: folderByLstat,
 
   freeRamMB: () => Math.floor(field(meminfo(), "MemAvailable") / 1024),
   swapUsedMB: () => {
@@ -44,6 +76,34 @@ export const linux: Platform = {
     return Math.floor((field(t, "SwapTotal") - field(t, "SwapFree")) / 1024);
   },
   commitMB: () => null, // Linux overcommits; the OOM killer, not the commit limit, is what bites
+  memoryUse() {
+    const out: ProcMem[] = [];
+    for (const d of readdirSync("/proc")) {
+      if (!/^\d+$/.test(d)) continue;
+      try {
+        const st = readFileSync(`/proc/${d}/status`, "utf8");
+        out.push({ pid: Number(d), ppid: field(st, "PPid"), name: /^Name:\s+(.*)$/m.exec(st)?.[1] ?? "", started: 0, commitMB: 0, ramMB: field(st, "RssAnon") / 1024 });
+      } catch {}
+    }
+    return out;
+  },
+  memoryMeter(name) {
+    let most = 0;
+    const look = setInterval(() => {
+      try {
+        most = Math.max(most, this.metered([{ name, pid: process.pid }])[0] ?? 0);
+      } catch {} // an error in a timer would end the process
+    }, 1000);
+    look.unref();
+    return { add() {}, end: () => (clearInterval(look), most || null) };
+  },
+  // What the process that counts them started, itself left out. Those whose parent has ended are missed.
+  metered(runs) {
+    if (!runs.length) return [];
+    const list = this.memoryUse(), below = Map.groupBy(list, (p) => p.ppid);
+    const sum = (pid: number): number => (below.get(pid) ?? []).reduce((t, p) => t + p.ramMB + sum(p.pid), 0);
+    return runs.map((r) => (list.length ? Math.round(sum(r.pid)) : null));
+  },
 
   startedAt(pid) {
     const k = this.startKey(pid);
@@ -130,18 +190,35 @@ export const linux: Platform = {
       }).join("\n"),
 
   memoryCapKind: (mode) => describeCap(capPlan(mode)),
+  capsWhole: (mode) => capIsStrong(capPlan(mode)),
 
-  async runCapped(cmd, capMB, mode) {
-    const r = cappedRun(cmd, capMB, mode);
+  async runCapped(cmd, capMB, mode, onLine) {
+    const { argv, cap } = cappedRun(cmd, capMB, mode);
     try {
-      return await runInherit(r.argv);
+      const code = await runInherit(argv, undefined, projectEnv(process.env), false, onLine);
+      return { code, hit: code && cap ? await this.capHit(cap) : null };
     } finally {
-      if (r.cgroup) removeCgroup(r.cgroup);
+      if (cap?.startsWith("cgroup:")) removeCgroup(cap.slice(7));
     }
   },
 
   // A background run (headless) outlives this process: its empty cgroup is removed by a later run's sweep.
-  cappedArgv: (cmd, capMB, mode, low) => cappedRun(cmd, capMB, mode, low).argv,
+  cappedArgv: cappedRun,
+  async capHit(cap) {
+    const [, kind, at] = /^(\w+):(.*)$/.exec(cap) ?? [];
+    return kind === "cgroup" ? cgroupHit(at) : kind === "user" || kind === "system" ? hitOfScope(kind === "user", at) : null;
+  },
+  startBackground(cmd, { cwd, env, stdout, stderr }) {
+    const fds: number[] = [], output = (file?: string) => (file === undefined ? "ignore" : fds[fds.push(openSync(file, "w")) - 1]);
+    try {
+      const out = output(stdout), err = stderr === stdout ? out : output(stderr);
+      const p = spawnOwn(cmd, { cwd, env, stdin: "ignore", stdout: out, stderr: err, detached: true });
+      p.unref();
+      return p.pid;
+    } finally {
+      fds.forEach((fd) => closeSync(fd));
+    }
+  },
   contain: () => true, // spawned detached: setsid() made it the leader of its own process group
 
   stopGroup(pid, _name, force) {
@@ -152,6 +229,11 @@ export const linux: Platform = {
     } catch {
       return false; // no such group (ESRCH): every process of it has exited
     }
+  },
+
+  cpuMeter: (child) => () => {
+    const us = child.resourceUsage()?.cpuTime.total;
+    return us === undefined ? null : Number(us) / 1000;
   },
 
   rendererLoad() {

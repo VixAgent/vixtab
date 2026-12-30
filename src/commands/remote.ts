@@ -4,7 +4,7 @@
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { type Args, has, parseArgs, str } from "../core/args.ts";
+import { type Args, type Options, has, parseArgs, specOf, str } from "../core/args.ts";
 import { boardKind, syncBoard, ticketFile, ticketOnBoard } from "../core/boardstore.ts";
 import { type SessionEntry, registry, sessionTokens, transcriptPath } from "../core/claude.ts";
 import { type Config, defaultBranch, findRepo, isId, loadConfig, sessionLabel, worktreeOf } from "../core/config.ts";
@@ -18,12 +18,13 @@ import {
   updatesPath, watchLocks, writeOffers, writeState, writeTab,
 } from "../core/remote.ts";
 import { git, run } from "../core/run.ts";
+import { isDone, readClaim } from "../core/claims.ts";
+import { excludeLocally } from "../core/ticketwt.ts";
 import { type Imported, droppedLine, importTranscript, transcriptText } from "../core/transcript.ts";
 import { selfArgv } from "../core/self.ts";
-import { VixError, fail, native, norm, nowIso, samePath, sleep } from "../core/util.ts";
+import { VixError, fail, native, norm, nowIso, samePath, sleep, tidy } from "../core/util.ts";
 import { platform } from "../platform/index.ts";
 import { type OpenOptions, openOne } from "./session.ts";
-import { excludeLocally, isDone, readClaim } from "./ticket.ts";
 
 export const HELP = `vixtab remote — follow jobs that a job source (a web app) runs elsewhere for you, open their results here
 
@@ -50,7 +51,7 @@ export const HELP = `vixtab remote — follow jobs that a job source (a web app)
                                   where to work and how to finish (merge, pull request or pushed branch). Reports "opened"
   remote decline <id> [--reason "…"]   tell the job source you will not run it (once; the offer is dropped)
   remote show <id> [--json]       a job: state, result, branch, PR, tokens, summary, commits, sessions, decisions
-  remote log <id> [--follow] [--every S]   its log; --follow: every S seconds (default 10) until the job has ended
+  remote log <id> [--follow [--every S]]   its log; --follow: every S seconds (default 10) until the job has ended
   remote open <id> [--no-tab] [--trust] [--no-gate]
                                   the job's result here: picks the allowed clone, git fetch, a ticket <id> (ticket new --id)
                                   claimed on the job's branch (from the last commit when the result is "merged", else
@@ -87,9 +88,22 @@ const tabGraceMs = () => Number(process.env.VIXTAB_REMOTE_TAB_GRACE_MS ?? 30_000
 export type RemoteDeps = { openTab: (c: Config, name: string, o: OpenOptions) => Promise<string[]> };
 const realDeps: RemoteDeps = { openTab: (c, name, o) => openOne(c, name, o) };
 
+export const OPTIONS: Options = {
+  connect: "",
+  disconnect: "",
+  status: "--json",
+  repo: "",
+  watch: "--jobs --json --parent <pid>",
+  accept: "--trust --no-gate",
+  decline: "--reason <text>",
+  show: "--json",
+  log: "--follow [--every <s>]",
+  open: "--no-tab --trust --no-gate",
+};
+
 export async function remote(argv: string[], deps: RemoteDeps = realDeps): Promise<void> {
   const [action, ...rest] = argv;
-  const a = parseArgs(rest, ["every", "reason", "parent"]);
+  const a = parseArgs(rest, specOf(argv, OPTIONS));
   switch (action) {
     case "connect":
       return connect(a);
@@ -618,7 +632,7 @@ function ticketForJob(c: Config, id: string, title: string, body: string, branch
       const t = title.replace(/\s+/g, " ").replace(/^-+/, "").trim().slice(0, 120) || id;
       vt(`vixtab ticket new --id ${id}`, "ticket", "new", t, "--id", id, "--body-file", join(tmp, "body.md"));
     } finally {
-      rmSync(tmp, { recursive: true, force: true });
+      tidy(tmp, { recursive: true });
     }
   }
   const W = worktreeOf(c, id), label = sessionLabel(c, id);
@@ -658,7 +672,7 @@ async function openJobTab(
   } catch (e) {
     if (!resumed) throw e;
     // A tab that is open but slow to start its CLI shows the imported session: keep it. Otherwise no tab shows it.
-    if (!(e instanceof VixError && /did not start its Claude process/.test(e.message))) rmSync(resumed.imported.file, { force: true });
+    if (!(e instanceof VixError && /did not start its Claude process/.test(e.message))) tidy(resumed.imported.file);
     if (!(e instanceof VixError && e.code === 4 && /empty tab/.test(e.message))) throw e;
     console.log(`transcript: not used — the tab did not open the imported session (${e.message.split("\n")[0]}); the tab opens on ${RESULT_FILE} instead`);
     out = await deps.openTab(c, id, options(resumed.fallback));
@@ -737,12 +751,13 @@ function trackedSha(repo: string, remote: string, branch: string): string | null
 }
 
 /** How the session ends the job, as the pre-filled prompt says it. */
-function finishText(finish: Finish, c: Config, id: string, remote: string, branch: string, base: string, ticket: string | null): string {
+export function finishText(finish: Finish, c: Config, id: string, remote: string, branch: string, base: string, ticket: string | null): string {
   const push = `git push -u ${remote} ${branch}`;
   if (finish === "push-branch") return `When the work is done: commit in the worktree and push its branch (${push}); do not merge it.`;
   if (finish === "pr")
     return `When the work is done: commit in the worktree, push its branch (${push}) and open a pull request into ${base} (gh pr create --base ${base} --head ${branch}); do not merge it.`;
-  const test = c.test ? ` -- ${c.test}` : " -- <test command>";
+  // With "tests" steps the steps are the gate: a command after -- would replace them.
+  const test = c.tests ? "" : c.test ? ` -- ${c.test}` : " -- <test command>";
   return (
     `When the work is done: commit in the worktree, run vixtab ticket merge ${id}${test} (it rebases, tests and merges into ${c.branch}), ` +
     `write commits, tests and notes under ## Answer in ${ticket ? native(ticket) : `the ticket (vixtab ticket show ${id})`}, then run vixtab ticket done ${id} from ${native(c.repo)}.`

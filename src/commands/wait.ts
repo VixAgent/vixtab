@@ -2,30 +2,42 @@
 // orchestrator spends no tokens while nothing happens (no polling loop in the conversation).
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { has, parseArgs, str } from "../core/args.ts";
+import { type Options, has, parseArgs, str } from "../core/args.ts";
 import { type Row, readyRows } from "../core/board.ts";
 import { codeOnly, readBoard, syncBoard } from "../core/boardstore.ts";
-import { type Config, isId, loadConfig, mainRef } from "../core/config.ts";
-import { exitEvents } from "../core/headless-runs.ts";
-import { fetchMain } from "../core/mainline.ts";
+import { census, reusedPid } from "../core/bridge.ts";
+import { changedFilesOfActive, countQuestionsOnBoard, isDone, settled } from "../core/claims.ts";
+import { type Config, isId, loadConfig, sessionLabel } from "../core/config.ts";
+import { configNow, waitsForConfig } from "../core/confignow.ts";
+import { conversationsFor, lastOpened } from "../core/conversations.ts";
+import { ensureWorker, readHandOver, returnedOf } from "../core/handover.ts";
+import { exitEvents, runsOf } from "../core/headless-runs.ts";
+import { fetchMain, mainSeen } from "../core/maingit.ts";
 import { alive } from "../core/proc.ts";
 import { git } from "../core/run.ts";
-import { fail, sleep } from "../core/util.ts";
-import { changedFilesOfActive, countQuestionsOnBoard, isDone, settled } from "./ticket.ts";
+import { type TabEvent, readTabLog } from "../core/tabs.ts";
+import { fail, native, sameLabel, sleep } from "../core/util.ts";
+import { readVerify } from "../core/verifystate.ts";
 
 export const HELP = `vixtab wait [--as <name>] [--every <seconds>] [--no-rebase] <id>[:<pid>] …
 
 Exits as soon as there is at least one NEW event for the listed tickets, printing one per line:
   done <id>                      the ticket is ✅ DONE (worktree removed) — close its tab
+  returned <id> <reason> <log>   the merge worker gave the ticket back (tests-failed, conflict, timeout, out-of-memory, error), nothing of it is
+                                 on main: its session fixes it and hands it over again (a headless one is resumed by itself)
   ask <id> #<n>                  the session asked question n (vixtab ticket show <id> --questions)
-  gone <id>                      the session (pid given as <id>:<pid>) exited before finishing
+  gone <id> [<what helps>]       the session (pid given as <id>:<pid>) exited before finishing. While its tab or its conversation is still
+                                 there, as after a restart of VS Code or the machine, the line names vixtab session restore <id>
   rebase <id> <files…>           main just received changes to files this active ticket also changes
   ready <id>                     a waiting ticket can start now: the last ticket in its After list (one you wait for) is done
   exit <id> <code> [<how>]       the ticket's last headless run (session open --headless, or a resume) ended with that exit
-                                 code; everything it started has stopped. <how>: max-minutes, closed, failed, failed usage
+                                 code; everything it started has stopped. <how>: out-of-memory, max-minutes, closed, failed, failed usage
                                  (stopped at the usage limit again after one resume), lost; none when claude ended by itself.
                                  A run that stops at the usage limit the first time is not reported: it resumes by itself.
                                  Its files are in <home>/headless/<id>/<run>/
+  main-red <commit> <id> <test>  the verification of main (vixtab verify) found a test that fails on main, broken by that
+                                 commit of ticket <id> ("-": none is named; vixtab status says why). Fix it, or revert the
+                                 commit. For orchestrators: not reported to --as <ticket id>
 Each event is reported once per --as name (default "orchestrator"), so several orchestrators do not swallow each other's events.
 Any session can use it: a ticket session that needs another ticket's result runs \`vixtab wait --as <its id> <other id>\`.
 `;
@@ -47,6 +59,23 @@ export type WaitTarget = { id: string; pid: number };
 /** The file that keeps which events `--as <name>` has seen. */
 export const waitStateFile = (c: Config, name: string) => join(c.locks, `wait-${name.replace(/[^\w.-]/g, "_")}.json`);
 
+/** Has the session of this pid ended? After a restart of the machine its number can be that of a program that started long after the tab was opened. */
+function ended(c: Config, t: WaitTarget, log: () => TabEvent[]): boolean {
+  if (!alive(t.pid)) return true;
+  const tab = lastOpened(c, sessionLabel(c, t.id), log());
+  return tab?.pid === t.pid && reusedPid({ pid: t.pid, at: new Date(tab.at).toISOString() });
+}
+/** What brings the session of a ticket back: session restore, while its tab or a conversation of it is there; "" for a headless run (its exit is told). */
+function whatHelps(c: Config, id: string, events: TabEvent[]): string {
+  try {
+    const { label, all } = conversationsFor(c, id, events), ran = new Set(runsOf(c, id).map((r) => r.sessionId ?? r.meta.sessionId));
+    const there = all.some((x) => x.talks && !ran.has(x.id)) ? "conversation" : [...census().values()].some((w) => w.labels.some((l) => sameLabel(l, label))) ? "tab" : "";
+    return there && ` its ${there} is still there: vixtab session restore ${id}`;
+  } catch {
+    return ""; // the event counts as told already: it must not be lost over its hint
+  }
+}
+
 /**
  * One look of vixtab wait: the NEW events of `targets` for `--as <name>` (each reported once per name, and recorded as seen
  * before it is returned), as the lines vixtab wait prints. `rebase: false` = --no-rebase (no fetch of main, no rebase events).
@@ -64,6 +93,8 @@ export function waitPass(c: Config, targets: WaitTarget[], name: string, o: { re
   })();
   const seen = new Set(st.seen);
   const events: string[] = [];
+  let read: TabEvent[] | null = null;
+  const log = () => (read ??= readTabLog());
   // "done" = the local marker, which `ticket done` writes LAST (after writing ✅ DONE and removing the worktree): the session
   // has nothing left to clean up, so the orchestrator may close its tab. ✅ DONE on the board can appear a moment earlier.
   // The markers are read ONCE per pass, before the board: "ready" below uses this same reading.
@@ -73,10 +104,18 @@ export function waitPass(c: Config, targets: WaitTarget[], name: string, o: { re
       if (!seen.has(`done ${t.id}`)) events.push(`done ${t.id}`);
       continue;
     }
-    if (t.pid && !alive(t.pid) && !seen.has(`gone ${t.id}:${t.pid}`)) events.push(`gone ${t.id}:${t.pid}`);
+    const back = returnedOf(c, t.id), key = back && `returned ${t.id} ${back.reason}${back.log ? ` ${native(back.log)}` : ""} @${Date.parse(back.at)}`;
+    if (key && !seen.has(key)) events.push(key);
+    // A ticket handed over needs no session any more: the merge worker finishes it.
+    if (t.pid && !seen.has(`gone ${t.id}:${t.pid}`) && !readHandOver(c, t.id) && ended(c, t, log)) events.push(`gone ${t.id}:${t.pid}`);
   }
   // Headless runs: the end of each run once (a new run of the same ticket ends at another time).
   for (const e of exitEvents(c, targets.map((t) => t.id))) if (!seen.has(e.key)) events.push(e.key);
+  // A test red on main: the orchestrator's to have fixed, not a waiting ticket session's.
+  if (!isId(c, name)) for (const r of readVerify(c).red) {
+    const key = `main-red ${r.sha?.slice(0, 10) ?? "-"} ${r.ticket ?? "-"} ${r.unit || r.step} @${Date.parse(r.at)}`;
+    if (!seen.has(key)) events.push(key);
+  }
   // The private board is read as it is: main is fetched for the rebase events (and for a legacy board) only.
   if (!o.rebase) syncBoard(c);
   else fetchMain(c);
@@ -91,7 +130,7 @@ export function waitPass(c: Config, targets: WaitTarget[], name: string, o: { re
       if (!seen.has(key)) events.push(key);
     }
   }
-  const head = git(c.repo, "rev-parse", mainRef(c)).out.trim();
+  const head = mainSeen(c);
   if (o.rebase && st.main && head && st.main !== head) {
     const touched = new Set(git(c.repo, "log", "--format=", "--name-only", `${st.main}..${head}`).out.split("\n").map((f) => f.trim()).filter(codeOnly(c)));
     if (touched.size) {
@@ -113,11 +152,15 @@ export function waitPass(c: Config, targets: WaitTarget[], name: string, o: { re
   for (const e of events) if (!e.startsWith("rebase ")) st.seen.push(e);
   writeFileSync(file, JSON.stringify({ seen: [...new Set(st.seen)].slice(-2000), main: st.main }));
   if (!existsSync(file)) fail(`cannot write ${file}`);
-  return events.map((e) => e.replace(/^(gone \S+):\d+$/, "$1").replace(/^(exit .+) @\d+$/, "$1"));
+  return events.map((e) => e.replace(/^gone (\S+):\d+$/, (_, id) => `gone ${id}${whatHelps(c, id, log())}`).replace(/^((?:exit|main-red|returned) .+) @\d+$/, "$1"));
 }
 
+export const OPTIONS: Options = {
+  "": "--as <name> --every <s> --no-rebase",
+};
+
 export async function wait(argv: string[]): Promise<void> {
-  const a = parseArgs(argv, ["as", "every"]);
+  const a = parseArgs(argv, OPTIONS[""]);
   const c = loadConfig();
   const targets = a._.map((t) => {
     const [id, pid] = t.split(":");
@@ -127,7 +170,11 @@ export async function wait(argv: string[]): Promise<void> {
   if (!targets.length) return void console.log(HELP);
   const name = str(a, "as") ?? "orchestrator";
   const every = Math.max(5, Number(str(a, "every") ?? 30)) * 1000;
-  for (;;) {
+  for (let told = ""; ; ) {
+    const { not } = configNow(c);
+    if (not !== told) console.error(not ? `  … ${waitsForConfig(not)}` : "  … the config can be used again");
+    told = not;
+    ensureWorker(c);
     const events = waitPass(c, targets, name, { rebase: !has(a, "no-rebase") });
     if (events.length) return void console.log(events.join("\n"));
     await sleep(every);

@@ -1,8 +1,8 @@
 // vixtab events — the machine-readable log of ticket and session changes (<home>/events.jsonl, see core/events.ts).
-import { has, parseArgs, str } from "../core/args.ts";
+import { type Options, has, parseArgs, str } from "../core/args.ts";
 import { loadConfig } from "../core/config.ts";
 import { EventTail, type VixEvent } from "../core/events.ts";
-import type { QueueInfo } from "../core/mergequeue.ts";
+import { retriedValue } from "../core/retry.ts";
 import { fail, sleep } from "../core/util.ts";
 
 export const HELP = `vixtab events [--since <seq>] [--follow] [--json]
@@ -12,17 +12,32 @@ Every change of a ticket or session, one per line, from <home>/events.jsonl: { s
   session_started  a session runs for <id>: session_id, model, mode (tab or headless), label, pid
   ask              ticket ask: question (its number), session, text
   answered         ticket answer: question (the number answered), text
-  merged           ticket merge put the branch on main: branch, commits ([{ sha, title }], SHAs after the rebase), pushed_to,
-                   timings ({ waitSlot, pre, waitLock, locked, push, total } in seconds, null for a step that did not
-                   run; waitSlot: waiting for a heavy slot of the machine, both test phases together), queue (the line
-                   for the merge lock: position and waiting at entry, expectSec, agingSec, order, keptPlace, overtaken
-                   [{ by, reason }], left: "conflict" or null)
+  handed-over      ticket hand-over gave the ticket to the merge worker: branch, head (the commit)
+  merged           the merge worker put the ticket on main: branch, commits ([{ sha, title }], SHAs as on main), pushed_to,
+                   handed_over (the commit that was given), batch (the tickets pushed together), timings ({ waitLock, waitSlot,
+                   pre, locked, push, total } in seconds, null for a step that did not run; waitLock: from the hand-over
+                   until its batch began; waitSlot: waiting for a heavy slot of the machine; pre: the batch's tests, locked:
+                   those under the merge lock); through the test cache, cache ({ pre, locked }: { ran,
+                   cached } units, null for a phase without one; in the short line pre:<ran>/<ran + cached>); retried
+                   ([{ phase, step, file, test, limitMs, tookMs, cpuAvg, slowdown, signal, result }]: the test cases run
+                   again because they timed out under load, merge.retry; only when there were any; in the short line
+                   retried=<n>(passed|failed)); red_on_main
+                   (tests that failed as they already did on main, which did not stop the merge; only when there were any)
   pushed           ticket finish pushed the ticket's branch, not main (--push-branch, or red tests): branch, pushed_to
   done             ticket done: the worktree is gone, the tab can close (session; leftover: { files, bytes } when its
                    folder could not be deleted completely)
   failed           a merge (or the push of done, or ticket finish) failed: step, reason (conflict, tests-failed, timeout,
-                   network, error), code, message; timings for a merge, queue once it got into the line, files on a
-                   conflict
+                   out-of-memory, network, error), code, message; from the merge worker also returned: true (the ticket came back: fix it and
+                   hand it over again), files (in conflict, or the red test files), with (the commits and tickets it conflicts
+                   with, or was tested on), log (the red run's output), timings, cache and retried as for merged
+  main-red         a test fails on main (vixtab verify): id (the ticket whose commit broke it, else the main branch), step,
+                   test, tests (its failed tests, null: not named), why (commit, no-commit, no-base, unsteady), commit and
+                   title (why commit), good (the last commit it passed on), seen (the commit it was seen red on), learned
+                   (the files that are now dependencies of the test), below (a step that it builds on was red there: what it says
+                   itself is not known), over (how many commits right before commit say nothing of it: it may be one of them),
+                   passes (it is red in the verification's worktree on this very commit of main, which a merge has passed it on:
+                   red there only), together (the test files that are red only beside the others of their run)
+  main-green       a test that was red on main passes there again: step, test, commit
   exit             a headless session ended: code
   released         ticket release: session, reason, worktree_kept
 
@@ -34,14 +49,14 @@ The file rotates at 10 MB (events.1.jsonl keeps the one before); --since reads a
 
 const POLL_MS = 300;
 
-// A merge's line for the lock: place:2/4, then overtaken:<n>, kept (its place from before a conflict), left:conflict.
-const queueValue = (q: QueueInfo) =>
-  [`place:${q.position}/${q.waiting}`, q.overtaken?.length ? `overtaken:${q.overtaken.length}` : "", q.keptPlace ? "kept" : "", q.left ? `left:${q.left}` : ""]
-    .filter(Boolean)
-    .join(",");
+// What the test cache saved per phase: pre:3/29,locked:2/29 (units run of the units); a phase without it left out.
+const cacheValue = (c: Record<string, { ran: number; cached: number } | null>) =>
+  Object.entries(c).filter(([, x]) => x).map(([k, x]) => `${k}:${x!.ran}/${x!.ran + x!.cached}`).join(",") || "none";
 
 const value = (v: unknown, k = ""): string => {
-  if (k === "queue" && v && typeof v === "object" && "position" in v) return queueValue(v as QueueInfo);
+  if (k === "retried" && Array.isArray(v)) return retriedValue(v);
+  if (k === "batch" && Array.isArray(v)) return v.join(",");
+  if (k === "cache" && v && typeof v === "object" && "pre" in v) return cacheValue(v as Record<string, { ran: number; cached: number } | null>);
   if (Array.isArray(v) && v.every((x) => typeof x?.sha === "string")) return v.map((x) => x.sha.slice(0, 10)).join(",") || "none";
   if (typeof v === "string") return /^[^\s"=]+$/.test(v) ? v : JSON.stringify(v);
   // Numbers by name (a merge's timings): pre:12,waitLock:3,push:0,total:16 — the steps that did not run (null) left out.
@@ -54,8 +69,12 @@ export const humanLine = (e: VixEvent) => {
   return [seq, at, type, id, ...Object.entries(rest).map(([k, v]) => `${k}=${value(v, k)}`)].join(" ");
 };
 
+export const OPTIONS: Options = {
+  "": "--since <seq> --follow --json",
+};
+
 export async function events(argv: string[]): Promise<void> {
-  const a = parseArgs(argv, ["since"]);
+  const a = parseArgs(argv, OPTIONS[""]);
   const since = str(a, "since") ?? "0";
   if (!/^\d+$/.test(since)) fail(`--since: the seq of the last event read (a whole number), not "${since}"`, 2);
   const c = loadConfig();

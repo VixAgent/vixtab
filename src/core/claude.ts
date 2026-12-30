@@ -6,16 +6,17 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { platform } from "../platform/index.ts";
+import { spawnOwn, which } from "./program.ts";
 import { run } from "./run.ts";
 import { alive } from "./proc.ts";
-import { HOME, fail, isInside, native, norm, sleep } from "./util.ts";
+import { HOME, fail, isInside, native, norm, sleep, tidy } from "./util.ts";
 
 export const claudeDir = () => norm(process.env.CLAUDE_CONFIG_DIR ?? join(HOME, ".claude"));
 export const sessionsDir = () => join(claudeDir(), "sessions");
 export const projectsDir = () => join(claudeDir(), "projects");
 export const skillsDir = () => join(claudeDir(), "skills");
 
-export type SessionEntry = { pid: number; sessionId: string; cwd: string; entrypoint?: string; name?: string };
+export type SessionEntry = { pid: number; sessionId: string; cwd: string; entrypoint?: string; name?: string; startedAt?: number };
 
 /** ~/.claude/sessions/<pid>.json, one file per running Claude Code process. */
 export function registry(): SessionEntry[] {
@@ -61,7 +62,7 @@ export function findClaudeBinary(): string | null {
     }
   }
   found.sort((a, b) => a.v[0] - b.v[0] || a.v[1] - b.v[1] || a.v[2] - b.v[2]);
-  return found.at(-1)?.path ?? Bun.which("claude");
+  return found.at(-1)?.path ?? which("claude");
 }
 
 let versionCache: number[] | null | undefined;
@@ -107,8 +108,28 @@ export const flat = (s: string) => s.replace(ANSI, "").replace(/\s+/g, "");
 
 export class TrustNeeded extends Error {}
 
+/**
+ * Would Claude Code resume this session in a tab? The rule of its VS Code extension (the "Resume precheck" in its log; read in 2.1.357 and
+ * 2.1.358): the transcript holds a line of type user, assistant, system or attachment, looked for as this text anywhere in the file. A title is not
+ * enough: without such a line the tab shows an empty conversation, on another session id.
+ */
+export const MESSAGE_LINES = ["user", "assistant", "system", "attachment"].map((t) => `"type":"${t}"`);
+export function resumable(transcript: string): boolean {
+  const text = textOf(transcript);
+  return MESSAGE_LINES.some((m) => text.includes(m));
+}
+const textOf = (file: string) => {
+  try {
+    return readFileSync(file, "utf8");
+  } catch {
+    return ""; // not written yet
+  }
+};
+/** The types of a transcript's lines, each once: what an error says of it. */
+const lineTypes = (transcript: string) => [...new Set([...textOf(transcript).matchAll(/^\{"type":"([\w-]+)"/gm)].map((m) => m[1]))].join(", ");
+
 /** Model Claude Code records on the error messages it writes itself (an unknown model, an API error). */
-const SYNTHETIC = "<synthetic>";
+export const SYNTHETIC = "<synthetic>";
 type Answer = { model: string; text: string; done: boolean };
 /** The last assistant message of a transcript: its model, its text and whether the turn ended. */
 export function lastAnswer(transcript: string): Answer | null {
@@ -235,15 +256,42 @@ export function transcriptTokens(transcript: string): { found: boolean; subagent
  * assistant message (unless --model or ANTHROPIC_MODEL is given), and the VS Code tab starts its CLI without --model. So the
  * bootstrap CLI gets `--model <m>` (a flag for that process only: no settings file is written, unlike `/model`) and sends one
  * short prompt that the model answers. That one turn is the only cost.
+ *
+ * The id it returns is that of a session that a tab can resume (`resumable`), looked at once its CLI has ended. The CLI writes the title at once and
+ * the lines of the /rename command about 1 s later, more on a busy machine; one that is told to exit in between can end without them. Such a session
+ * is of no use: its files go, and the session is made once more.
  */
-export async function createLabeledSession(label: string, cwd: string, trust: boolean, o: { vscodeTrusted?: boolean; model?: string } = {}): Promise<string> {
+export async function createLabeledSession(label: string, cwd: string, trust: boolean, o: SessionOptions = {}): Promise<string> {
+  let held = "";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const id = crypto.randomUUID(), transcript = transcriptPath(cwd, id);
+    await runToTitle(id, transcript, label, cwd, trust, o);
+    if (resumable(transcript)) return id;
+    held = lineTypes(transcript) || "nothing";
+    tidy(transcript);
+    tidy(transcript.replace(/\.jsonl$/, ""), { recursive: true }); // <id>/custom-title.json: Claude Code keeps the title there too
+  }
+  return fail(
+    `the session for ${label} was made twice, and Claude Code would resume neither: its transcript holds ${held}, but no message line (user, assistant, system or attachment). No tab was opened. The machine may be overloaded: try again later; if it happens every time, this version of Claude Code writes its transcripts in another way than VixTab knows`,
+    3,
+  );
+}
+type SessionOptions = { vscodeTrusted?: boolean; model?: string };
+
+/** Until `is` holds, at most `ms`: whether it does. */
+async function holds(is: () => boolean, ms: number): Promise<boolean> {
+  for (const end = Date.now() + ms; !is(); await sleep(50)) if (Date.now() >= end) return false;
+  return true;
+}
+
+/** 1 run of the CLI for createLabeledSession: /rename (and the model's turn), then /exit. When it returns, the CLI has ended. */
+async function runToTitle(id: string, transcript: string, label: string, cwd: string, trust: boolean, o: SessionOptions): Promise<void> {
   const bin = findClaudeBinary() ?? fail("Claude Code CLI not found: install the Claude Code VS Code extension (or set VIXTAB_CLAUDE_BIN)", 3);
-  const id = crypto.randomUUID();
-  const transcript = transcriptPath(cwd, id);
-  const titled = () => existsSync(transcript) && readFileSync(transcript, "utf8").includes('"type":"custom-title"');
+  const titled = () => textOf(transcript).includes('"type":"custom-title"');
+  const from = Date.now();
   let screen = "";
   const dec = new TextDecoder();
-  const p: any = Bun.spawn([bin, "-n", label, "--session-id", id, ...(o.model ? ["--model", o.model] : [])], {
+  const p: any = spawnOwn([bin, "-n", label, "--session-id", id, ...(o.model ? ["--model", o.model] : [])], {
     cwd: native(cwd),
     env: o.vscodeTrusted ? { ...cleanEnv(), CLAUDE_CODE_SANDBOXED: "1" } : cleanEnv(),
     terminal: {
@@ -255,6 +303,13 @@ export async function createLabeledSession(label: string, cwd: string, trust: bo
     },
   } as any);
   const type = (s: string) => p.terminal.write(s);
+  /** Type a line, and Enter once the CLI shows it (or after `ms`: how it draws a line is not fixed). */
+  const enter = async (s: string, ms = 500) => {
+    const seen = screen.length;
+    type(s);
+    await holds(() => flat(screen.slice(seen)).includes(flat(s)), ms);
+    type("\r");
+  };
   const abort = (code: number, why: string): never => {
     try {
       p.kill();
@@ -263,9 +318,10 @@ export async function createLabeledSession(label: string, cwd: string, trust: bo
   };
   try {
     let ready = false, trustAnswered = false;
-    for (let i = 0; i < 120 && !ready; i++, await sleep(500)) {
+    const prompts = () => /bypasspermissions|forshortcuts/i.test(flat(screen));
+    for (let i = 0; i < 120 && !ready; i++, await holds(() => ready || prompts(), 500)) {
       const s = flat(screen);
-      if (/bypasspermissions|forshortcuts/i.test(s)) ready = true;
+      if (prompts()) ready = true;
       else if (/trustthisfolder|Yes,Itrust|Doyoutrustthefiles/i.test(s) && !trustAnswered) {
         if (!trust) throw new TrustNeeded(cwd);
         // Read the option order and the pointer from the FIRST full drawing of the prompt ("❯ No, exit / Yes, I trust this
@@ -293,6 +349,7 @@ export async function createLabeledSession(label: string, cwd: string, trust: bo
       if (p.exitCode !== null) abort(3, `Claude CLI exited early (code ${p.exitCode})`);
     }
     if (!ready) abort(3, "Claude CLI not ready after 60 s");
+    const startMs = Date.now() - from;
     for (let attempt = 0; attempt < 2 && !titled(); attempt++) {
       if (attempt) {
         type("\x1b");
@@ -300,31 +357,30 @@ export async function createLabeledSession(label: string, cwd: string, trust: bo
         type("\x1b");
         await sleep(300);
       }
-      type(`/rename ${label}`);
-      await sleep(500);
-      type("\r");
-      for (let i = 0; i < 20 && !titled(); i++) await sleep(500);
+      await enter(`/rename ${label}`);
+      await holds(titled, 10_000);
     }
     if (!titled()) abort(3, `Claude CLI did not write the session title to ${native(transcript)}`);
     if (o.model) {
-      type(`VixTab opened this tab on the ${o.model} model. Reply with one word: ready`);
-      await sleep(500);
-      type("\r");
+      await enter(`VixTab opened this tab on the ${o.model} model. Reply with one word: ready`);
       let a: Answer | null = null;
       for (let i = 0; i < 240 && !(a = lastAnswer(transcript))?.done; i++) await sleep(500);
       if (!a?.done) abort(3, `the ${o.model} model did not answer within 120 s`);
       else if (a.model === SYNTHETIC) abort(3, `the model "${o.model}" did not answer: ${a.text.slice(0, 300)}`);
     }
-    type("/exit");
-    await sleep(300);
-    type("\r");
-    for (let i = 0; i < 20 && p.exitCode === null; i++) await sleep(500);
+    // The lines that a tab needs come after the title, sooner than the CLI took to start on this machine just now. One that keeps them until it
+    // ends writes them then: it is asked to end all the same.
+    const ended = () => p.exitCode !== null;
+    await holds(() => resumable(transcript) || ended(), startMs);
+    if (!ended()) await enter("/exit", 300);
+    // Whatever it still has to write is lost when it is stopped: one that has not written those lines gets as long as for its start.
+    if (!(await holds(ended, 10_000)) && !resumable(transcript)) await holds(ended, 50_000);
   } finally {
     if (p.exitCode === null) {
       try {
         p.kill();
+        await Promise.race([p.exited, sleep(10_000)]);
       } catch {}
     }
   }
-  return id;
 }

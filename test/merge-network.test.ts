@@ -2,15 +2,19 @@
 // local bare repository behind git's ext:: transport: a small script that fails like an intermittent DNS failure while a
 // counter file (one per service: upload-pack = fetch, receive-pack = push) is above 0, and otherwise runs git's own service.
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ANSWER_PLACEHOLDER } from "../src/core/board.ts";
 import { readEvents } from "../src/core/events.ts";
 import { NETWORK_EXIT, unreachable } from "../src/core/run.ts";
 
+import { cleanUp } from "./e2e.ts";
+import { gitWith } from "./git.ts";
+import { LIMIT } from "./wait.ts";
+
 const root = mkdtempSync(join(tmpdir(), "vixtab-netfail-"));
-afterAll(() => rmSync(root, { recursive: true, force: true }));
+afterAll(() => cleanUp(root), 60_000);
 const cli = join(import.meta.dir, "..", "src", "cli.ts");
 writeFileSync(join(root, "empty.gitconfig"), "");
 const env: Record<string, string> = {
@@ -28,11 +32,7 @@ const sh = (cmd: string[], cwd: string) => {
   const r = Bun.spawnSync(cmd, { cwd, env, stdout: "pipe", stderr: "pipe" });
   return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
 };
-const git = (cwd: string, ...a: string[]) => {
-  const r = sh(["git", ...a], cwd);
-  if (r.code !== 0) throw new Error(`git ${a.join(" ")}: ${r.err}`);
-  return r.out;
-};
+const git = gitWith({ env });
 const vt = (cwd: string, ...a: string[]) => sh([process.execPath, cli, ...a], cwd);
 
 const flaky = join(root, "flaky.ts");
@@ -129,15 +129,16 @@ describe("ticket merge and done with a remote that cannot be reached", () => {
     failNext("upload-pack", 1);
     failNext("receive-pack", 2);
     const r = vt(P, "ticket", "merge", "T-001");
-    expect([r.code, r.err]).toEqual([0, expect.stringContaining("Could not resolve host: example.invalid")]);
-    expect(r.err.match(/the remote could not be reached .* trying again in 0 s/g)?.length).toBe(3);
+    const log = readFileSync(join(H, "logs", "merge.log"), "utf8"); // the merge worker's
+    expect([r.code, log]).toEqual([0, expect.stringContaining("Could not resolve host: example.invalid")]);
+    expect(log.match(/the remote could not be reached .* trying again in 0 s/g)?.length).toBe(3);
     expect(onMain("one.txt")).toBe(true);
     expect(lockFree()).toBe(true);
     expect(vt(P, "ticket", "done", "T-001").code).toBe(0);
     expect(ticketText("T-001").text).toMatch(/✅ DONE \(S-T-001\) — session \*\*S-T-001\*\* \(/);
-  }, 60_000);
+  }, LIMIT);
 
-  test("a fetch that keeps failing: exit 9 with the command and git's message, nothing pushed, the lock released", () => {
+  test("a fetch that keeps failing: exit 75 with the command and git's message, nothing pushed, the lock released", () => {
     const W = worked("T-002", "two.txt");
     const before = remoteHead();
     failNext("upload-pack", 10);
@@ -151,18 +152,18 @@ describe("ticket merge and done with a remote that cannot be reached", () => {
     const e = lastFailed();
     expect(e).toMatchObject({ id: "T-002", step: "merge", reason: "network", code: NETWORK_EXIT });
     expect(e?.message).toMatch(/^git fetch -q origin main failed — the remote could not be reached \(tried 4 times\): .*Could not resolve host: example\.invalid$/);
-  }, 60_000);
+  }, LIMIT);
 
-  test("a push that keeps failing: exit 9, nothing pushed, the lock released", () => {
+  test("a push that keeps failing: exit 75, nothing pushed, the lock released", () => {
     const before = remoteHead();
     failNext("receive-pack", 10);
     const r = vt(P, "ticket", "merge", "T-002");
     expect(r.code).toBe(NETWORK_EXIT);
-    expect(r.err).toContain("git push -q origin HEAD:main");
+    expect(r.err).toMatch(/git push -q origin [0-9a-f]{40}:refs\/heads\/main/);
     expect([remoteHead(), lockFree(), onMain("two.txt")]).toEqual([before, true, false]);
-  }, 60_000);
+  }, LIMIT);
 
-  test("done refuses a branch that is not on main (exit 2), and refuses when main cannot be fetched (exit 9)", () => {
+  test("done refuses a branch that is not on main (exit 2), and refuses when main cannot be fetched (exit 75)", () => {
     const W = join(H, "wt-T-002");
     const r = vt(P, "ticket", "done", "T-002");
     expect(r.code).toBe(2);
@@ -178,7 +179,7 @@ describe("ticket merge and done with a remote that cannot be reached", () => {
     expect(vt(P, "ticket", "merge", "T-002").code).toBe(0);
     expect(vt(P, "ticket", "done", "T-002").code).toBe(0);
     expect([onMain("two.txt"), existsSync(W)]).toEqual([true, false]);
-  }, 60_000);
+  }, LIMIT);
 
   test("done --force: ✅ DONE without a push, the worktree removed, the branch kept", () => {
     const W = worked("T-003", "three.txt");
@@ -189,7 +190,7 @@ describe("ticket merge and done with a remote that cannot be reached", () => {
     expect([remoteHead(), onMain("three.txt"), existsSync(W)]).toEqual([before, false, false]);
     expect(ticketText("T-003").text).toMatch(/✅ DONE \(S-T-003\) — session \*\*S-T-003\*\*, done --force: branch `vixtab\/T-003` not on origin\/main, kept/);
     expect(sh(["git", "rev-parse", "-q", "--verify", "refs/heads/vixtab/T-003"], P).code).toBe(0);
-  }, 60_000);
+  }, LIMIT);
 
   test("a git failure that is not the network is not tried again: exit 1, the lock released", () => {
     const W = worked("T-004", "four.txt");
@@ -200,5 +201,5 @@ describe("ticket merge and done with a remote that cannot be reached", () => {
     expect(r.err).not.toContain("trying again");
     expect([lockFree(), existsSync(W)]).toEqual([true, true]);
     expect(lastFailed()).toMatchObject({ id: "T-004", step: "merge", reason: "error", code: 1 });
-  }, 60_000);
+  }, LIMIT);
 });

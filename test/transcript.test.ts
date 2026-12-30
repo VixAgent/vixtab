@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { transcriptPath } from "../src/core/claude.ts";
 import { SAMPLE, SAMPLE_ANSWER, importTranscript, readTranscript, sampleTranscript } from "../src/core/transcript.ts";
 import { VixError, native } from "../src/core/util.ts";
+import { LIMIT } from "./wait.ts";
 
 const root = mkdtempSync(join(tmpdir(), "vixtab-transcript-"));
 const folder = join(root, "work", "app");
@@ -104,5 +105,5 @@ describe("session import", () => {
     expect(out).toContain("1 session-owner");
     const usage = Bun.spawnSync([process.execPath, join(import.meta.dir, "..", "src", "cli.ts"), "session", "import", file], { stdout: "pipe", stderr: "pipe" });
     expect(usage.exitCode).toBe(2);
-  });
+  }, LIMIT);
 });

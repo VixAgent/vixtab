@@ -1,15 +1,19 @@
 // The "merge-main" lock: granted in arrival order across processes, an older CLI that only polls still kept out; ticket done
 // on a private board does not wait for it, on a legacy board it still goes through it. Through the CLI, in throwaway repositories.
 import { afterAll, describe, expect, test } from "bun:test";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ANSWER_PLACEHOLDER, addRow, boardReadme, renderTicket } from "../src/core/board.ts";
 import { Locks } from "../src/core/locks.ts";
 
+import { cleanUp } from "./e2e.ts";
+import { gitWith } from "./git.ts";
+import { LIMIT, until } from "./wait.ts";
+
 const root = mkdtempSync(join(tmpdir(), "vixtab-mergelock-"));
-afterAll(() => rmSync(root, { recursive: true, force: true }));
+afterAll(() => cleanUp(root), 60_000);
 const cli = join(import.meta.dir, "..", "src", "cli.ts");
 writeFileSync(join(root, "empty.gitconfig"), "");
 const env: Record<string, string> = {
@@ -27,11 +31,7 @@ const sh = (cmd: string[], cwd: string): Out => {
   const r = Bun.spawnSync(cmd, { cwd, env, stdout: "pipe", stderr: "pipe" });
   return { code: r.exitCode ?? -1, out: r.stdout.toString(), err: r.stderr.toString() };
 };
-const git = (cwd: string, ...a: string[]) => {
-  const r = sh(["git", ...a], cwd);
-  if (r.code !== 0) throw new Error(`git ${a.join(" ")}: ${r.err}`);
-  return r.out;
-};
+const git = gitWith({ env });
 const vt = (cwd: string, ...a: string[]) => sh([process.execPath, cli, ...a], cwd);
 /** The CLI in the background. */
 function vtLater(cwd: string, ...a: string[]) {
@@ -44,11 +44,6 @@ function vtLater(cwd: string, ...a: string[]) {
   return { result, exited: () => exited, kill: () => p.kill() };
 }
 /** Wait until `ok()` holds, up to `ms`. */
-async function until(ok: () => boolean, ms: number): Promise<boolean> {
-  for (const end = Date.now() + ms; Date.now() < end; await Bun.sleep(50)) if (ok()) return true;
-  return ok();
-}
-
 /** <dir>/origin.git (bare) + <dir>/project with one commit on main, and `files` in that commit. */
 function project(name: string, files: Record<string, string> = {}): string {
   const dir = join(root, name), P = join(dir, "project");
@@ -95,7 +90,7 @@ release();
     start("poller", "poll");
     for (const [i, who] of ["A", "B", "C"].entries()) {
       start(who, "queue");
-      expect(await until(() => L.waiters("merge-main").length === i + 1, 15_000)).toBe(true);
+      await until(`${who} is in line`, () => L.waiters("merge-main").length === i + 1, { pids: () => procs.map((p) => p.pid) });
     }
     expect(L.waiters("merge-main").map((w) => w.note)).toEqual(["A", "B", "C"]);
     appendFileSync(log, "in holder\nout holder\n");
@@ -108,7 +103,7 @@ release();
     expect(lines.filter((l) => l.startsWith("in ")).map((l) => l.slice(3)).filter((w) => w !== "poller" && w !== "holder")).toEqual(["A", "B", "C"]);
     expect(existsSync(join(dir, "merge-main.lock"))).toBe(false);
     expect(L.waiters("merge-main")).toEqual([]);
-  }, 90_000);
+  }, LIMIT);
 });
 
 describe("ticket done and the merge-main lock", () => {
@@ -130,10 +125,8 @@ describe("ticket done and the merge-main lock", () => {
     const hold = L.tryTake("merge-main", "a long merge")!;
     try {
       const done = vtLater(P, "ticket", "done", "T-001");
-      const finished = await until(done.exited, 30_000);
-      if (!finished) done.kill();
+      await until("done has ended", done.exited, { dir: join(root, "private") });
       const r = await done.result;
-      expect(finished).toBe(true);
       expect([r.code, r.err]).toEqual([0, expect.not.stringContaining("waiting for lock merge-main")]);
       expect(L.owner("merge-main")?.note).toBe("a long merge"); // still ours: done never took it
       expect(readFileSync(f, "utf8")).toMatch(/✅ DONE \(S-1\) — session \*\*S-1\*\* \(/);
@@ -143,7 +136,7 @@ describe("ticket done and the merge-main lock", () => {
     } finally {
       hold();
     }
-  }, 90_000);
+  }, LIMIT);
 
   test("legacy board: done waits in line for merge-main, then pushes ✅ DONE with the code", async () => {
     const c = { prefix: "T-", digits: 3, branch: "main" } as any;
@@ -166,7 +159,7 @@ describe("ticket done and the merge-main lock", () => {
     let hold: (() => void) | null = L.tryTake("merge-main", "a long merge")!;
     try {
       const done = vtLater(P, "ticket", "done", "T-001");
-      expect(await until(() => L.waiters("merge-main").some((w) => w.note.startsWith("merge ")), 30_000)).toBe(true);
+      await until("done waits in line", () => L.waiters("merge-main").some((w) => w.note === "status of wt-T-001"), { dir: join(root, "legacy") });
       await Bun.sleep(500);
       expect(done.exited()).toBe(false);
       hold();
@@ -179,5 +172,5 @@ describe("ticket done and the merge-main lock", () => {
     } finally {
       hold?.();
     }
-  }, 90_000);
+  }, LIMIT);
 });

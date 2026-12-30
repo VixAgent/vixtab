@@ -8,6 +8,7 @@ import { join } from "node:path";
 import ORCHESTRATE from "../../skills/vixtab-orchestrate/SKILL.md" with { type: "text" };
 import TICKET from "../../skills/vixtab-ticket/SKILL.md" with { type: "text" };
 import { skillsDir } from "./claude.ts";
+import { cliVersion, installedCli, isThisProgram, runInstalled } from "./installed.ts";
 import { readPrefs, savePrefs } from "./prefs.ts";
 import { git } from "./run.ts";
 import { fail, native } from "./util.ts";
@@ -35,9 +36,9 @@ export function savedScope(): Scope | null {
 /** VIXTAB_SKILLS_SCOPE, else the saved choice, else every project. */
 export const currentScope = (): Scope => (process.env.VIXTAB_SKILLS_SCOPE ? parseScope(process.env.VIXTAB_SKILLS_SCOPE) : (savedScope() ?? DEFAULT_SCOPE));
 /** Save the scope and make the user-level skills match it (installed for "global", removed for "project"). */
-export function applyScope(s: Scope, force = false): string[] {
+export function applyScope(s: Scope, force = false, own = false): string[] {
   savePrefs({ skillsScope: s });
-  const notes = s === "global" ? installSkills(globalSkillsDir(), force) : removeSkills(globalSkillsDir());
+  const notes = s === "global" ? installGlobalSkills({ force, own }) : removeSkills(globalSkillsDir());
   notes.push(
     s === "global"
       ? "scope: every project — every Claude Code session on this machine can use VixTab (vixtab skills scope project to limit it)"
@@ -73,6 +74,31 @@ export function installSkills(dir: string, force = false): string[] {
   });
 }
 
+/**
+ * The skills and the CLI they call belong together: while a CLI is installed, only its own skills go into the folders Claude
+ * Code reads. Any other running program writes none and lets the installed one install its own when they are missing or of
+ * another version. `own`: setup, which has just installed this program.
+ */
+type Install = { repo?: string; force?: boolean; commit?: boolean; own?: boolean };
+function installFor(o: Install): string[] {
+  const dir = o.repo ? projectSkillsDir(o.repo) : globalSkillsDir();
+  const cli = o.own ? null : installedCli();
+  if (!cli || isThisProgram(cli)) {
+    const notes = installSkills(dir, o.force);
+    if (!cli && !o.own) notes.push("the vixtab command the skills call is not installed: run vixtab setup");
+    return notes;
+  }
+  const version = cliVersion(cli);
+  const theirs = `the installed vixtab ${version} (this program is ${VERSION})`;
+  if (skillsStatus(dir).every((s) => (s.state === "edited" ? !o.force : s.version === version))) return [`skills: left as they are, for ${theirs}`];
+  const args = ["skills", "install", ...(o.repo ? [] : ["--global"]), ...(o.force ? ["--force"] : []), ...(o.commit ? ["--commit"] : [])];
+  const r = runInstalled(cli, args, o.repo ? { cwd: o.repo, env: { VIXTAB_REPO: o.repo } } : {});
+  return r.code === 0
+    ? [`skills: installed by ${theirs}`]
+    : [`skills: not written; ${theirs} failed to install its own (${(r.err || r.out).trim().split("\n").pop()}): run vixtab setup`];
+}
+export const installGlobalSkills = (o: { force?: boolean; own?: boolean } = {}) => installFor(o);
+
 /** Remove the skills VixTab wrote into `dir` (files with the marker only). */
 export function removeSkills(dir: string): string[] {
   const out: string[] = [];
@@ -103,12 +129,12 @@ export function excludeSkillsFromGit(repo: string): void {
 
 /** Make sure the sessions of `repo` can use the skills, following the scope (global copies, or this repository's). */
 export function ensureSkillsFor(repo: string): string[] {
-  return currentScope() === "global" ? installSkills(globalSkillsDir()) : installProjectSkills(repo);
+  return currentScope() === "global" ? installGlobalSkills() : installProjectSkills(repo);
 }
 
 /** Install the skills for one repository, kept out of git unless `commit`. */
 export function installProjectSkills(repo: string, o: { force?: boolean; commit?: boolean } = {}): string[] {
-  const notes = installSkills(projectSkillsDir(repo), o.force);
+  const notes = installFor({ repo, ...o });
   if (!o.commit) excludeSkillsFromGit(repo);
   else notes.push(`commit them for your team: git add .claude/skills/${Object.keys(SKILLS).join(" .claude/skills/")}`);
   return notes;

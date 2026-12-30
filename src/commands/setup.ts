@@ -1,13 +1,14 @@
 // vixtab setup — install the CLI to ~/.vixtab/bin, put it on PATH, apply the skills scope (every project by default, or only the
 // repositories you orchestrate), optionally install the extension.
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { has, parseArgs, str } from "../core/args.ts";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { type Options, has, parseArgs, str } from "../core/args.ts";
 import { LEGACY_EXTENSION_ID } from "../core/bridge.ts";
+import { which } from "../core/program.ts";
 import { run, runInherit } from "../core/run.ts";
 import { isCompiled, selfArgv } from "../core/self.ts";
 import { applyScope, currentScope, parseScope } from "../core/skills.ts";
-import { HOME, IS_WIN, fail, native, pathKey } from "../core/util.ts";
+import { HOME, IS_WIN, fail, native, pathKey, tidy } from "../core/util.ts";
 import { platform } from "../platform/index.ts";
 
 export const BIN_DIR = join(HOME, ".vixtab", "bin");
@@ -32,17 +33,15 @@ export function installBin(): string {
   // cannot be deleted on Windows: skip it, the next upgrade removes it.
   for (const f of readdirSync(BIN_DIR)) {
     if (!f.startsWith("vixtab.old-")) continue;
-    try {
-      rmSync(join(BIN_DIR, f), { force: true });
-    } catch {}
+    tidy(join(BIN_DIR, f));
   }
   if (!isCompiled()) {
     // Development checkout: a shim that runs the sources with Bun (works in bash and Git Bash).
-    const [bun, cli] = selfArgv();
+    const [bun, ...cli] = selfArgv();
     const shim = join(BIN_DIR, "vixtab");
-    writeFileSync(shim, `#!/usr/bin/env bash\nexec "${bun.replace(/\\/g, "/")}" "${cli}" "$@"\n`);
+    writeFileSync(shim, `#!/usr/bin/env bash\nexec "${bun.replace(/\\/g, "/")}" ${cli.map((x) => `"${x}"`).join(" ")} "$@"\n`);
     chmodSync(shim, 0o755);
-    return `installed a development shim ${native(shim)} → ${cli}`;
+    return `installed a development shim ${native(shim)} → ${cli.at(-1)}`;
   }
   if (pathKey(process.execPath) === pathKey(target)) return `${native(target)} is this program`;
   // A running .exe cannot be overwritten on Windows, but it can be renamed.
@@ -52,19 +51,22 @@ export function installBin(): string {
   return `installed ${native(target)}`;
 }
 
+export const OPTIONS: Options = {
+  "": "--scope <scope> --bin --path --extension <vsix>",
+};
+
 export async function setup(argv: string[]): Promise<void> {
-  const a = parseArgs(argv, ["extension", "scope"]);
-  if (has(a, "help")) return void console.log(HELP);
+  const a = parseArgs(argv, OPTIONS[""]);
   const any = ["bin", "path", "extension"].some((k) => has(a, k));
   const want = (k: string) => (any ? has(a, k) : k === "bin" || k === "path");
   if (want("bin")) console.log(installBin());
   if (want("path")) console.log(platform.addToUserPath(BIN_DIR));
-  if (!any || str(a, "scope")) for (const n of applyScope(str(a, "scope") ? parseScope(str(a, "scope")) : currentScope())) console.log(n);
+  if (!any || str(a, "scope")) for (const n of applyScope(str(a, "scope") ? parseScope(str(a, "scope")) : currentScope(), false, want("bin"))) console.log(n);
   const vsix = str(a, "extension");
   if (vsix) {
     if (!existsSync(vsix)) fail(`no such file: ${vsix}`, 2);
-    const code = Bun.which("code") ?? fail("the `code` command is not on PATH (VS Code: Command Palette ▸ Shell Command: Install 'code' command)", 2);
-    process.exitCode = await runInherit([code, "--install-extension", vsix, "--force"]);
+    const code = which("code") ?? fail("the `code` command is not on PATH (VS Code: Command Palette ▸ Shell Command: Install 'code' command)", 2);
+    process.exitCode = await runInherit([code, "--install-extension", resolve(vsix), "--force"], HOME, process.env);
     // Up to 0.6.0 the extension's ID was phanthaitrung.vixtab: left installed, both copies would run in every window. The new
     // extension, started at once in the open windows, removes it too, often first.
     const listed = () => run([code, "--list-extensions"]).out.split(/\r?\n/).map((l) => l.trim().toLowerCase());

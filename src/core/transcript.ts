@@ -18,12 +18,13 @@
 // - The VS Code extension's session list leaves out "programmatic" sessions: an `entrypoint` of sdk-cli, sdk-ts or sdk-py in
 //   the first or last lines (what `claude -p` writes), or a `sessionKind` of daemon/daemon-worker. `claude-vscode.editor.open`
 //   on a session that is not listed opens an empty conversation. `claude --resume <id>` does not filter.
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CACHE } from "./bridge.ts";
 import { type SessionEntry, ANSI, claudeDir, claudeVersion, cleanEnv, flat, projectDir, registry, transcriptPath } from "./claude.ts";
 import type { Check } from "./headless.ts";
-import { fail, native, nowIso, sleep, writeAtomic } from "./util.ts";
+import { spawnOwn } from "./program.ts";
+import { fail, native, nowIso, sleep, tidy, writeAtomic } from "./util.ts";
 
 export const TRANSCRIPT_CHECKED_WITH = "2.1.332";
 
@@ -221,13 +222,13 @@ export async function importCheck(bin: string, o: { force?: boolean; timeoutMs?:
   } catch {}
   const dir = checkFolder();
   mkdirSync(dir, { recursive: true });
-  rmSync(projectDir(dir), { recursive: true, force: true });
+  tidy(projectDir(dir), { recursive: true });
   let screen = "", why = "", firstRun = false;
   let p: any = null;
   try {
     const r = importTranscript(sampleTranscript(), dir, CHECK_LABEL);
     const dec = new TextDecoder();
-    p = Bun.spawn([bin, "--resume", r.id], {
+    p = spawnOwn([bin, "--resume", r.id], {
       cwd: native(dir),
       // A folder VixTab made, with nothing in it; nothing is sent to the model.
       env: { ...cleanEnv(), CLAUDE_CODE_SANDBOXED: "1" },
@@ -264,7 +265,7 @@ export async function importCheck(bin: string, o: { force?: boolean; timeoutMs?:
         } catch {}
       }
     }
-    rmSync(projectDir(dir), { recursive: true, force: true });
+    tidy(projectDir(dir), { recursive: true });
   }
   try {
     mkdirSync(CACHE, { recursive: true });

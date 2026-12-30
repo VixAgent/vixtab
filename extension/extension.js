@@ -8,6 +8,8 @@
 // 3. Remote jobs: one `vixtab remote watch` per machine while a job source is connected, the jobs in the panel, a notification
 //    when one ends or asks, and Open result / Open on the web / Show log; jobs offered to run on this machine, with Open
 //    (remote accept) and Decline (see "Remote jobs" below).
+// 4. Progress: the running merges, heavy runs and gate waits of the window's project in the status bar, read from the CLI's
+//    progress records (see "Progress" below), also in ticket windows.
 const vscode = require("vscode");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -72,6 +74,14 @@ async function openSession(args) {
     publishTabs();
   }
 }
+// A tab label, or the label followed by one or more " (fork)" suffixes (Claude Code restores tabs as forks after a restart).
+function sameLabel(actual, label) {
+  if (actual === label) return true;
+  if (typeof actual !== "string" || !actual.startsWith(label)) return false;
+  const rest = actual.slice(label.length);
+  return rest.length > 0 && rest.split(" (fork)").join("") === "";
+}
+
 async function openSessionNow({ session, prompt, focus = false, here = false, stack = false, label, max = 0 }) {
   if (!UUID.test(session || "")) throw new Error("session must be a UUID");
   const held = claudeTabs().length;
@@ -86,7 +96,7 @@ async function openSessionNow({ session, prompt, focus = false, here = false, st
     // Count tabs by (column, label): Tab objects are not guaranteed to keep their identity between reads.
     const EMPTY = "Claude Code";
     const count = (lab) => claudeTabs().filter((x) => x.column === column && x.t.label === lab).length;
-    const countAll = (lab) => claudeTabs().filter((x) => x.t.label === lab).length;
+    const countAll = (lab) => claudeTabs().filter((x) => sameLabel(x.t.label, lab)).length;
     const emptyBefore = count(EMPTY), wantedBefore = countAll(label || "");
 
     // claude-vscode.editor.open(sessionId, initialPrompt, viewColumn | showOptions, group, fullEditor, options) — Claude Code's
@@ -134,8 +144,9 @@ async function closeWithTimeout(tab, ms = 120000) {
   await sleep(1000);
 }
 
-async function closeTab({ label }) {
-  const matches = vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter((t) => isClaudeTab(t) && t.label === label);
+// column: only a tab of that column (several can be called "Claude Code").
+async function closeTab({ label, column }) {
+  const matches = claudeTabs().filter((x) => sameLabel(x.t.label, label) && (!column || x.column === column)).map((x) => x.t);
   if (matches.length !== 1) return { closed: false, matches: matches.length, layout: layout() };
   await closeWithTimeout(matches[0]);
   await vscode.commands.executeCommand("workbench.action.evenEditorWidths");
@@ -291,7 +302,10 @@ function cliPath() {
     }
     return bundled;
   }
-  return fs.existsSync(INSTALLED) ? INSTALLED : "vixtab";
+  if (fs.existsSync(INSTALLED)) return INSTALLED;
+  // Not started by its name: Windows looks for that in the current folder first, which may be a repository. Nowhere: the error names the place it belongs in.
+  const folders = (process.env.PATH || "").split(path.delimiter).map((d) => d.replace(/"/g, "")).filter((d) => (EXE ? /^([a-z]:[\\/]|[\\/]{2})/i : /^\//).test(d));
+  return folders.map((d) => path.join(d, `vixtab${EXE}`)).find((f) => fs.existsSync(f)) || INSTALLED;
 }
 
 // quiet: background reads for the side panel — nothing in the output channel unless they fail.
@@ -326,7 +340,7 @@ const needsSetup = () => !(fs.existsSync(INSTALLED) || fs.existsSync(path.join(o
 const PREFS = path.join(os.homedir(), ".vixtab", "config.json");
 function scope() {
   const s = vscode.workspace.getConfiguration("vixtab").inspect("skillsScope");
-  const explicit = (s && (s.workspaceFolderValue || s.workspaceValue || s.globalValue)) || null;
+  const explicit = (s && s.globalValue) || null; // for every project: not what a repository's .vscode/settings.json says
   if (explicit) return explicit === "perProject" ? "project" : "global";
   try {
     const saved = JSON.parse(fs.readFileSync(PREFS, "utf8")).skillsScope;
@@ -340,7 +354,7 @@ function scope() {
 // explicitly is copied there (`vixtab usage limit <n>`).
 function usageLimitSetting() {
   const s = vscode.workspace.getConfiguration("vixtab").inspect("usageLimit");
-  const v = s && (s.workspaceFolderValue ?? s.workspaceValue ?? s.globalValue);
+  const v = s && s.globalValue; // as in scope()
   return Number.isInteger(v) && v >= 1 && v <= 100 ? v : null;
 }
 async function syncUsageLimit(announce) {
@@ -454,6 +468,406 @@ function tooltip(version) {
   return md;
 }
 
+// ── Progress ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+// The CLI writes one record per running long operation in <project home>/progress/<pid>.json (src/core/progress.ts) and
+// lists the homes in ~/.vixtab/locks/progress-homes/. The status bar shows those of this window's project, read straight from
+// the files (no CLI call per refresh): every 5 s while any runs, every 15 s otherwise. The line format is the CLI's.
+const PROGRESS_HOMES = path.join(process.env.VIXTAB_MACHINE_LOCKS || path.join(os.homedir(), ".vixtab", "locks"), "progress-homes");
+const pathKey = (p) => {
+  const k = path.resolve(p).replace(/\\/g, "/").replace(/\/+$/, "");
+  return process.platform === "win32" ? k.toLowerCase() : k;
+};
+const inside = (p, root) => {
+  const a = pathKey(p), b = pathKey(root);
+  return a === b || a.startsWith(`${b}/`);
+};
+/** The folders of this window, and for a ticket window the repository its workspace file belongs to. */
+function windowFolders() {
+  const folders = (vscode.workspace.workspaceFolders || []).filter((f) => f.uri.scheme === "file").map((f) => f.uri.fsPath);
+  const ws = workspaceFile();
+  if (ws && isTicketWindow()) folders.push(path.dirname(path.dirname(path.dirname(ws))));
+  return folders;
+}
+function progressAlive(r) {
+  if (r.host && r.host !== os.hostname()) return true; // another machine's (a shared folder): cannot tell
+  // The pid may be another process's by now: the machine has started since the record was written, or (Linux, as the CLI: the
+  // start time in clock ticks of 10 ms) the process with that pid started at another time than the record's. Windows has no
+  // cheap way to ask for a start time here: there the CLI removes the record the next time it reads them.
+  if (Date.parse(r.updatedAt || r.startedAt) < Date.now() - os.uptime() * 1000 - 2000) return false;
+  try {
+    if (r.started && process.platform === "linux") {
+      const st = fs.readFileSync(`/proc/${r.pid}/stat`, "utf8");
+      return Math.abs(Number(st.slice(st.lastIndexOf(")") + 2).split(" ")[19]) * 10 - r.started) <= 2000;
+    }
+    process.kill(r.pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+}
+/** This window's project's running long operations, oldest first. */
+function readProgressRecords() {
+  const out_ = [];
+  for (const { home } of projectHomes())
+    for (const r of readRecords(path.join(home, "progress"), ".json"))
+      if (typeof r.pid === "number" && typeof r.phase === "string" && progressAlive(r)) out_.push(r);
+  return out_.sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
+}
+/** The VixTab folders of the projects this window has open ({ home, repo }), from the index the CLI keeps of them. */
+function projectHomes() {
+  const folders = windowFolders(), seen = new Set();
+  return readRecords(PROGRESS_HOMES, ".json").filter((idx) => {
+    if (typeof idx.home !== "string" || seen.has(pathKey(idx.home))) return false;
+    seen.add(pathKey(idx.home));
+    return folders.some((f) => (idx.repo && (inside(f, idx.repo) || inside(idx.repo, f))) || inside(f, idx.home));
+  });
+}
+/** The objects in the JSON files of `dir` whose names end with `end`; one that cannot be read now is left out. */
+function readRecords(dir, end) {
+  let names = [];
+  try {
+    names = fs.readdirSync(dir).filter((n) => n.endsWith(end));
+  } catch {}
+  return names.flatMap((n) => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(dir, n), "utf8")) || [];
+    } catch {
+      return [];
+    }
+  });
+}
+const fmtDur = (ms) => {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60), r = s % 60;
+  if (m < 60) return r ? `${m}m${String(r).padStart(2, "0")}s` : `${m}m`;
+  return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}m`;
+};
+const ordinal = (n) => `${n}${n % 100 >= 11 && n % 100 <= 13 ? "th" : ["th", "st", "nd", "rd"][n % 10] || "th"}`;
+/** The CLI's progress line (progressLine in src/core/progress.ts). */
+function progressLine(r, now = Date.now()) {
+  const el = now - Date.parse(r.phaseStartedAt), exp = r.expectedMs;
+  let s = `[${r.kind} ${Array.isArray(r.ids) ? r.ids.join(", ") : r.label}] ${r.phase} ${fmtDur(el)}`;
+  if (exp > 0)
+    s += el > exp ? ` of ~${fmtDur(exp)}, longer than usual (+${fmtDur(el - exp)})` : ` of ~${fmtDur(exp)} (${Math.min(99, Math.round((el / exp) * 100))}%), eta ${fmtDur(exp - el)}`;
+  if (r.step) s += ` · step ${r.step.i}/${r.step.n} ${r.step.name}`;
+  if (r.place) s += ` · ${ordinal(r.place.position)} of ${r.place.waiting} in line`;
+  if (r.total) s += ` · ${r.done || 0}/${r.total}${r.unit ? ` ${r.unit}` : ""}`;
+  if (r.detail) s += ` (${r.detail})`;
+  return s;
+}
+/** "T-035 tests-pre 42%", "T-036 wait-batch 2nd 4m" (its place in line, the time left), "T-037 tests-locked +1m20s" (past its estimate), "T-038 run 2m30s". */
+function progressShort(r, now = Date.now()) {
+  const el = now - Date.parse(r.phaseStartedAt), exp = r.expectedMs;
+  const how = r.place ? `${ordinal(r.place.position)}${exp > el ? ` ${fmtDur(exp - el)}` : ""}` : exp > 0 ? (el > exp ? `+${fmtDur(el - exp)}` : `${Math.min(99, Math.round((el / exp) * 100))}%`) : fmtDur(el);
+  return `${r.label} ${r.phase} ${how}`;
+}
+/**
+ * How far a running phase (or a part of one) is, 0..0.99: by its expected time, else by its counts; a part that ended is 1.
+ * null: nothing to draw (no estimate and no counts, or a place in line, which is said in words).
+ */
+function progressFraction(r, now = Date.now()) {
+  if (r.state && r.state !== "running") return 1;
+  if (r.place) return null;
+  const el = now - Date.parse(r.phaseStartedAt || r.startedAt);
+  if (r.expectedMs > 0 && Number.isFinite(el)) return Math.max(0, Math.min(0.99, el / r.expectedMs));
+  if (r.total > 0 && r.done != null) return Math.max(0, Math.min(0.99, r.done / r.total));
+  return null;
+}
+const BAR_CELLS = 5;
+/** The status bar's ●●●○○ (Segoe UI and the macOS / Linux UI fonts have both): the last cell fills only at 1. */
+function progressBar(f) {
+  const n = f >= 1 ? BAR_CELLS : Math.max(0, Math.min(BAR_CELLS - 1, Math.round((f || 0) * BAR_CELLS)));
+  return "●".repeat(n) + "○".repeat(BAR_CELLS - n);
+}
+/** The tooltip's bar, in a code block in the editor font: the CLI's textBar (src/core/progress.ts). */
+function textBar(f, width = 20) {
+  const halves = Math.floor(Math.min(1, Math.max(0, f || 0)) * width * 2), full = Math.floor(halves / 2), half = halves % 2;
+  return "█".repeat(full) + (half ? "▌" : "") + "─".repeat(width - full - half);
+}
+/** "T-035 ●●○○○ 42% 3m" (the time left), "… +1m20s" past the estimate; without a fraction, progressShort's words. */
+function progressChip(r, now = Date.now()) {
+  const f = progressFraction(r, now);
+  if (f == null) return progressShort(r, now);
+  const el = now - Date.parse(r.phaseStartedAt), exp = r.expectedMs;
+  const how = !(exp > 0) ? `${Math.round(f * 100)}%` : el > exp ? `+${fmtDur(el - exp)}` : `${Math.min(99, Math.round(f * 100))}% ${fmtDur(exp - el)}`;
+  return `${r.label} ${progressBar(f)} ${how}`;
+}
+const ACTIVE_MARK = "▸";
+/**
+ * Whether the operation belongs to the ticket of the tab labeled `tabLabel` (or a fork of it), the label being
+ * `<prefix>-<id>`; a batch of the merge worker (`ids`) belongs to each of its tickets. A record of an older vixtab has no
+ * `id`: its `label` stands for it.
+ */
+function ofTabTicket(r, tabLabel, prefix) {
+  const names = Array.isArray(r.ids) ? r.ids : [r.id === undefined ? r.label : r.id];
+  return !!tabLabel && !!prefix && names.some((name) => typeof name === "string" && !!name && sameLabel(tabLabel, name.startsWith(`${prefix}-`) ? name : `${prefix}-${name}`));
+}
+/** The active tab's ticket first, the rest in their order; `active` holds that ticket's operations. */
+function orderByActive(runs, tabLabel, prefixOf) {
+  const active = new Set(runs.filter((r) => ofTabTicket(r, tabLabel, prefixOf(r))));
+  return { runs: [...active, ...runs.filter((r) => !active.has(r))], active };
+}
+/** "3 running ●●●○○ · 2 in line · next T-051 in 2m": the mean fraction, and the operation with the least estimated time left. */
+function progressSummary(runs, now = Date.now()) {
+  const fs_ = runs.map((r) => progressFraction(r, now)).filter((f) => f != null);
+  const waits = runs.filter((r) => r.place).length;
+  let s = `${runs.length - waits} running`;
+  if (fs_.length) s += ` ${progressBar(fs_.reduce((a, b) => a + b, 0) / fs_.length)}`;
+  if (waits) s += ` · ${waits} in line`;
+  let next = null;
+  for (const r of runs) {
+    const left = r.expectedMs - (now - Date.parse(r.phaseStartedAt));
+    // A place in line ends in a turn, not in a result; past its estimate, nobody knows when it ends.
+    if (r.place || !(r.expectedMs > 0) || !(left > 0)) continue;
+    if (!next || left < next.left) next = { r, left };
+  }
+  return next ? `${s} · next ${next.r.label} in ${fmtDur(next.left)}` : s;
+}
+/**
+ * The status bar's text for runs in display order: a chip each up to `max` operations; past it, the active tab's chip (if it
+ * has one) and a summary of all.
+ */
+function progressStatusText(runs, now = Date.now(), { active = new Set(), max = 3 } = {}) {
+  const chip = (r) => `${active.has(r) ? ACTIVE_MARK : ""}${progressChip(r, now)}`;
+  if (runs.length <= max) return runs.map(chip).join(" · ");
+  const first = runs.find((r) => active.has(r));
+  return [...(first ? [chip(first)] : []), progressSummary(runs, now)].join(" · ");
+}
+/** An operation's lines in the tooltip: its bar and the CLI's line, then a bar per part. */
+function progressTooltipLines(r, now = Date.now()) {
+  const f = progressFraction(r, now);
+  const lines = [`${f == null ? "" : `${textBar(f)} `}${progressLine(r, now)}`];
+  const parts = Array.isArray(r.parts) ? r.parts.filter((p) => p && typeof p.name === "string") : [];
+  const width = Math.max(0, ...parts.map((p) => p.name.length));
+  for (const p of parts) {
+    const pf = progressFraction(p, now);
+    const count = p.total > 0 ? `${p.done || 0}/${p.total}` : pf != null && p.state === "running" ? `${Math.round(pf * 100)}%` : "";
+    const state = p.state === "running" ? (pf == null ? "running" : "") : p.state === "ok" ? "" : p.state;
+    lines.push(["  " + p.name.padEnd(width), pf == null ? "" : textBar(pf), count, state].filter(Boolean).join(" "));
+  }
+  return lines;
+}
+/** The label of the window's active editor tab when it is a Claude Code tab, else null. */
+function activeClaudeLabel() {
+  const t = vscode.window.tabGroups.activeTabGroup?.activeTab;
+  return t && isClaudeTab(t) ? t.label : null;
+}
+/** The tab label prefix of a record's project, as the CLI resolves it (config, else the folder's initials). */
+function recordPrefix(r) {
+  for (const dir of [r.project, r.home]) {
+    if (!dir) continue;
+    try {
+      const p = JSON.parse(fs.readFileSync(path.join(dir, "vixtab.config.json"), "utf8")).sessionPrefix;
+      if (p) return p;
+      break;
+    } catch {}
+  }
+  return r.project ? folderPrefix(path.basename(r.project)) : null;
+}
+/** folderPrefix in src/core/config.ts. */
+function folderPrefix(folder) {
+  const words = folder.normalize("NFD").replace(/\p{M}/gu, "").replace(/\u0111/gi, "d").split(/[^A-Za-z0-9]+/).filter(Boolean);
+  const p = words.length > 1 ? words.map((w) => w[0]).join("").slice(0, 4) : (words[0] ?? "").slice(0, 3);
+  return p.toUpperCase() || "VT";
+}
+function progressItem(context) {
+  const item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 49);
+  item.command = "vixtab.showProgress";
+  let timer = null, shownFor = null;
+  const tick = () => {
+    const config = vscode.workspace.getConfiguration("vixtab");
+    const all = config.get("statusBar") ? readProgressRecords() : [];
+    shownFor = activeClaudeLabel();
+    if (!all.length) item.hide();
+    else {
+      const now = Date.now();
+      const { runs, active } = orderByActive(all, shownFor, recordPrefix);
+      const max = Math.max(1, Math.min(6, Math.trunc(Number(config.get("statusBarMaxItems"))) || 3));
+      item.text = `$(sync~spin) ${progressStatusText(runs, now, { active, max })}`;
+      const blocks = runs.map((r) => {
+        const [head, ...parts] = progressTooltipLines(r, now);
+        return ["```text", `${active.has(r) ? ACTIVE_MARK : ""}${head}`, ...parts, "```"].join("\n");
+      });
+      item.tooltip = new vscode.MarkdownString(["**VixTab — running now**", "", ...blocks, "", "Click: *vixtab progress* in the output"].join("\n\n"));
+      item.show();
+    }
+    clearTimeout(timer);
+    timer = setTimeout(tick, all.length ? 5000 : 15000);
+  };
+  // Another tab came to the front: reorder at once.
+  const onTabs = () => activeClaudeLabel() !== shownFor && tick();
+  context.subscriptions.push(
+    item,
+    { dispose: () => clearTimeout(timer) },
+    vscode.window.tabGroups.onDidChangeTabs(onTabs),
+    vscode.window.tabGroups.onDidChangeTabGroups(onTabs),
+    vscode.workspace.onDidChangeConfiguration((e) => (e.affectsConfiguration("vixtab.statusBar") || e.affectsConfiguration("vixtab.statusBarMaxItems")) && tick()),
+  );
+  tick();
+}
+async function showProgress() {
+  const folder = windowFolders()[0];
+  out.show(true);
+  await runCli(["progress"], folder);
+}
+
+// ── Tickets that the merge worker returned (<home>/handover/<id>.result.json, src/core/handover.ts) ───────────────────────
+/** Those of this window's projects that nobody has taken up again. */
+const readReturned = () =>
+  projectHomes().flatMap(({ home, repo }) => readRecords(path.join(home, "handover"), ".result.json").filter((o) => o.result === "returned" && typeof o.id === "string").map((o) => ({ ...o, home, project: repo })));
+/** "VixTab: T-003 came back from the merge — Tests failed (exit 1): test/c.test.ts". */
+const returnedText = (o) => `VixTab: ${o.id} came back from the merge — ${String(o.message || o.reason).split("\n")[0].replace(/ Output: .*$/, "")}`;
+/** Each return is said once on this machine: by the window that has the ticket's tab, else by one that has the project open. */
+function watchReturned(context) {
+  const seen = new Set();
+  const tick = () => {
+    for (const o of readReturned()) {
+      const key = [pathKey(o.home), o.id, o.at], label = `${recordPrefix(o)}-${o.id}`;
+      if (seen.has(key.join("\n"))) continue;
+      seen.add(key.join("\n"));
+      const here = claudeTabs().some((x) => sameLabel(x.t.label, label));
+      setTimeout(async () => {
+        if (!markNotified(NOTIFIED, key, `${o.id} returned\n`)) return;
+        const open = here ? "Open session" : "Open ticket", log_ = "Show output";
+        const a = await vscode.window.showWarningMessage(returnedText(o), open, ...(o.log && fs.existsSync(o.log) ? [log_] : []));
+        if (a === open && !(await revealTab(label))) await showTicket(o.id, o.project);
+        if (a === log_) await vscode.window.showTextDocument(vscode.Uri.file(o.log));
+      }, here ? 0 : vscode.window.state.focused ? 6000 : 9000); // longer than a window with the tab takes to look (5 s)
+    }
+  };
+  const timer = setInterval(tick, 5000);
+  context.subscriptions.push({ dispose: () => clearInterval(timer) });
+}
+/** Where the notifications shown on this machine are marked, one file each (cleaned by Remote). */
+const NOTIFIED = path.join(CACHE, "remote", "notified");
+/** Creates the marker file of a notification in `dir`; false when it exists (another window, or an earlier run, showed it). */
+function markNotified(dir, parts, text) {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, crypto.createHash("sha1").update(parts.join("\n")).digest("hex")), text, { flag: "wx" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ── Timeline ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+// The Timeline view (under the VixTab tree; it can be dragged to the bottom panel) and the editor tab of "VixTab: Open
+// Timeline" draw `vixtab timeline --json` (timeline-view.js; the model is src/core/timeline.ts). The CLI is asked only while a
+// page is visible: every 3 s while a merge, heavy run or gate wait runs, every 10 s otherwise, and at once when a page shows
+// or its range changes (the page itself grows running bars to now in between). The orientation (rows | columns) is
+// remembered per workspace; the setting vixtab.timeline.orientation is the default. Clicking a row shows that ticket's
+// Claude tab when this window has it, otherwise the ticket.
+const timelineView = require("./timeline-view.js");
+/** The data each range needs: what is in view and some of what came before it, to scroll back to. */
+const TIMELINE_SINCE = { "1h": "6h", "6h": "24h", "24h": "72h", all: "all" };
+const ORIENTATION_KEY = "vixtab.timeline.orientation";
+function timelineOrientation() {
+  const saved = ctx.workspaceState.get(ORIENTATION_KEY);
+  if (saved === "rows" || saved === "columns") return saved;
+  return vscode.workspace.getConfiguration("vixtab").get("timeline.orientation") === "columns" ? "columns" : "rows";
+}
+const FOCUS_GROUP = ["First", "Second", "Third", "Fourth", "Fifth", "Sixth", "Seventh", "Eighth"];
+/** Bring this window's Claude tab labeled `label` (or a fork of it) to the front; false when this window has none. */
+async function revealTab(label) {
+  for (const g of vscode.window.tabGroups.all) {
+    const i = g.tabs.findIndex((t) => isClaudeTab(t) && sameLabel(t.label, label));
+    if (i < 0 || !(g.viewColumn >= 1 && g.viewColumn <= FOCUS_GROUP.length)) continue;
+    await vscode.commands.executeCommand(`workbench.action.focus${FOCUS_GROUP[g.viewColumn - 1]}EditorGroup`);
+    await vscode.commands.executeCommand("workbench.action.openEditorAtIndex", i);
+    return true;
+  }
+  return false;
+}
+class Timeline {
+  constructor() {
+    this.pages = new Set(); // { webview, visible(), range }
+    this.model = null;
+    this.at = 0;
+    this.busy = false;
+    this.panel = null;
+    this.timer = setInterval(() => void this.refresh(false), 1000);
+  }
+  dispose() {
+    clearInterval(this.timer);
+  }
+  // The view (WebviewViewProvider).
+  resolveWebviewView(view) {
+    const page = this.attach(view.webview, () => view.visible, true);
+    view.onDidChangeVisibility(() => view.visible && void this.refresh(true));
+    view.onDidDispose(() => this.pages.delete(page));
+  }
+  // The wide editor tab.
+  open() {
+    if (this.panel) return this.panel.reveal();
+    const panel = (this.panel = vscode.window.createWebviewPanel("vixtab.timelineEditor", "VixTab Timeline", vscode.ViewColumn.Active, { enableScripts: true, localResourceRoots: [] }));
+    const page = this.attach(panel.webview, () => panel.visible, false);
+    panel.onDidChangeViewState(() => panel.visible && void this.refresh(true));
+    panel.onDidDispose(() => {
+      this.pages.delete(page);
+      this.panel = null;
+    });
+  }
+  attach(webview, visible, inView) {
+    webview.options = { enableScripts: true, localResourceRoots: [] };
+    const page = { webview, visible, range: ctx.workspaceState.get("vixtab.timeline.range") || "6h" };
+    this.pages.add(page);
+    webview.html = timelineView.timelineHtml(this.model, { nonce: crypto.randomBytes(18).toString("base64"), cspSource: webview.cspSource, orientation: timelineOrientation(), range: page.range, inView });
+    webview.onDidReceiveMessage((m) => void this.onMessage(page, m || {}));
+    return page;
+  }
+  post(msg, pages = this.pages) {
+    for (const p of pages) void p.webview.postMessage(msg);
+  }
+  async setOrientation(o) {
+    await ctx.workspaceState.update(ORIENTATION_KEY, o);
+    this.post({ type: "orientation", value: o });
+  }
+  async onMessage(page, m) {
+    if (m.type === "ready" || m.type === "range") {
+      const r = m.type === "ready" ? m.range : m.value;
+      if (TIMELINE_SINCE[r]) page.range = r;
+      if (m.type === "range") await ctx.workspaceState.update("vixtab.timeline.range", page.range);
+      // A page shown again starts from the HTML it was given: bring it up to date.
+      if (m.type === "ready") this.post({ type: "orientation", value: timelineOrientation() }, [page]);
+      if (m.type === "ready" && this.model) this.post({ type: "model", model: this.model }, [page]);
+      return this.refresh(true);
+    }
+    if (m.type === "orientation" && (m.value === "rows" || m.value === "columns")) return this.setOrientation(m.value);
+    if (m.type === "openEditor") return this.open();
+    if (m.type === "reveal" && typeof m.id === "string") {
+      if (typeof m.label === "string" && (await revealTab(m.label))) return;
+      return showTicket(m.id);
+    }
+  }
+  async refresh(force) {
+    const shown = [...this.pages].filter((p) => p.visible());
+    if (!shown.length || this.busy) return;
+    const running = this.model && this.model.rows.some((r) => r.bars.some((b) => b.live && b.kind !== "ticket"));
+    if (!force && Date.now() - this.at < (running ? 3000 : 10000)) return;
+    const order = Object.keys(TIMELINE_SINCE);
+    const since = TIMELINE_SINCE[order[Math.max(...shown.map((p) => order.indexOf(p.range)))] || "6h"];
+    const folder = windowFolders()[0];
+    if (!folder) return this.post({ type: "error", text: "Open a folder (a git repository) to see its timeline." });
+    this.busy = true;
+    try {
+      const r = await runCli(["timeline", "--json", "--since", since], folder, true);
+      this.at = Date.now();
+      let model = null;
+      try {
+        model = JSON.parse(r.stdout);
+      } catch {}
+      if (model && model.v === 1 && Array.isArray(model.rows)) {
+        this.model = model;
+        this.post({ type: "model", model });
+      } else this.post({ type: "error", text: `No timeline: ${r.text.split("\n")[0] || "vixtab timeline gave no answer"}${/unknown command/.test(r.text) ? " (this vixtab is older than the extension: run VixTab: Set up)" : ""}` });
+    } finally {
+      this.busy = false;
+    }
+  }
+}
+
 async function createPlayground() {
   const dir = await vscode.window.showInputBox({ prompt: "Create the VixTab playground in", value: path.join(os.homedir(), "vixtab-playground") });
   if (!dir) return;
@@ -486,6 +900,8 @@ const node = (label, o = {}) => {
 };
 const TICKET_ICON = [
   [/^✅/, "pass", "testing.iconPassed"],
+  [/^⏳ HANDED OVER/, "git-merge", "charts.purple"],
+  [/^⏳ RETURNED/, "warning", "charts.orange"],
   [/^⏳/, "sync", "charts.blue"],
   [/^❓/, "question", "charts.yellow"],
   [/^☐/, "circle-large-outline", undefined],
@@ -953,14 +1369,7 @@ class Remote {
   }
   /** Creates the marker file of a notification; false when it exists (another window, or an earlier run, showed it). */
   mark(parts, text) {
-    const file = path.join(this.marks(), crypto.createHash("sha1").update(parts.join("\n")).digest("hex"));
-    try {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, text, { flag: "wx" });
-      return true;
-    } catch {
-      return false;
-    }
+    return markNotified(this.marks(), parts, text);
   }
   // Every window sees the change; the one that creates its marker file first shows it. A window that is not focused waits
   // 3 s, longer than a focused window takes to see the change (the cache is polled every 2 s).
@@ -1468,6 +1877,14 @@ function activate(context) {
   context.subscriptions.push({ dispose: () => remote && remote.dispose() });
   void remote.start();
   const view = vscode.window.createTreeView("vixtab.panel", { treeDataProvider: panel });
+  const timeline = new Timeline();
+  context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider("vixtab.timeline", timeline),
+    { dispose: () => timeline.dispose() },
+    vscode.commands.registerCommand("vixtab.openTimeline", () => timeline.open()),
+    vscode.commands.registerCommand("vixtab.toggleTimelineOrientation", () => timeline.setOrientation(timelineOrientation() === "rows" ? "columns" : "rows")),
+    vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration("vixtab.timeline.orientation") && timeline.post({ type: "orientation", value: timelineOrientation() })),
+  );
   const tick = setInterval(() => view.visible && panel.refresh(true), 60000); // the board changes while sessions work
   // Tabs: a cheap read every 5 s while the panel is visible; renderer load (it samples for seconds) at most once a minute.
   const tabsTick = setInterval(() => {
@@ -1488,6 +1905,7 @@ function activate(context) {
     vscode.commands.registerCommand("vixtab.setup", () => setup(false)),
     vscode.commands.registerCommand("vixtab.doctor", doctor),
     vscode.commands.registerCommand("vixtab.status", showStatus),
+    vscode.commands.registerCommand("vixtab.showProgress", showProgress),
     vscode.commands.registerCommand("vixtab.refresh", () => (panel.refresh(true), panel.pollTabs(false), panel.pollTabs(true), void remote.check(true))),
     vscode.commands.registerCommand("vixtab.clearClosedTabs", async () => {
       await runCli(["tabs", "clear"], undefined, true);
@@ -1523,6 +1941,8 @@ function activate(context) {
   context.subscriptions.push({ dispose: () => clearInterval(refresh) });
   showItem();
   context.subscriptions.push(item, vscode.workspace.onDidChangeConfiguration(showItem), vscode.workspace.onDidChangeWorkspaceFolders(showItem));
+  watchReturned(context);
+  progressItem(context); // running merges and tests: in ticket windows too (that is where the merges run)
 
   // Changing the scope setting applies it at once (skills installed for every project, or removed from ~/.claude/skills).
   context.subscriptions.push(
@@ -1568,4 +1988,5 @@ function deactivate() {
   }
 }
 
-module.exports = { activate, deactivate };
+// tabs, progress, timeline: for the tests
+module.exports = { activate, deactivate, tabs: { closeTab }, progress: { readProgressRecords, progressLine, progressShort, progressFraction, progressBar, textBar, orderByActive, progressSummary, progressStatusText, progressTooltipLines, readReturned, returnedText }, timeline: { revealTab, TIMELINE_SINCE } };

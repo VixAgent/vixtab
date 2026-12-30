@@ -1,15 +1,14 @@
 // vixtab board path | write | migrate — the private board (<home>/board), and moving a board made by older versions into it.
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { type Args, has, parseArgs, str } from "../core/args.ts";
+import { type Args, type Options, has, parseArgs, specOf, str } from "../core/args.ts";
 import { parseRows, withCurrentProtocol } from "../core/board.ts";
 import { boardDir, boardKind, boardWhere, commitOnBoard, createBoard, isLegacy, readBoardFile, syncBoard } from "../core/boardstore.ts";
 import { type Config, defaultHome, idPattern, isOwnId, loadConfig, mainRef } from "../core/config.ts";
-import { commitOnMainHeld, locksOf } from "../core/mainline.ts";
-import { BOARD_EDIT } from "../core/mergequeue.ts";
-import { git, gitOk } from "../core/run.ts";
+import { activeTickets } from "../core/claims.ts";
+import { commitOnMainHeld, locksOf } from "../core/maingit.ts";
+import { git, gitBytes, gitOk } from "../core/run.ts";
 import { fail, native } from "../core/util.ts";
-import { activeTickets } from "./ticket.ts";
 
 export const HELP = `vixtab board — the private ticket board
 
@@ -30,9 +29,15 @@ The board is a local git repository in <home>/board, outside the project and nev
 const CONFIG = "vixtab.config.json";
 const MOVE_MESSAGE = "Move the VixTab board out of the repository";
 
+export const OPTIONS: Options = {
+  path: "",
+  write: "--file <file>",
+  migrate: "--dry-run --keep-on-main --force",
+};
+
 export async function board(argv: string[]): Promise<void> {
   const [action, ...rest] = argv;
-  const a = parseArgs(rest, ["file"]);
+  const a = parseArgs(rest, specOf(argv, OPTIONS));
   const c = loadConfig();
   switch (action) {
     case "path":
@@ -75,7 +80,7 @@ const lsTree = (c: Config, rev: string, dir: string) =>
 const treeOf = (c: Config, rev: string, dir: string) => git(c.repo, "rev-parse", "-q", "--verify", `${rev}:${dir}`).out.trim();
 /** A file's bytes at `rev` (ticket files are text, but a board may hold anything). */
 function blob(c: Config, rev: string, path: string): Uint8Array {
-  const r = Bun.spawnSync(["git", "cat-file", "blob", `${rev}:${path}`], { cwd: c.repo });
+  const r = gitBytes(c.repo, ["cat-file", "blob", `${rev}:${path}`]);
   if (r.exitCode !== 0) fail(`git cat-file failed for ${rev}:${path}:\n${r.stderr.toString().trim()}`);
   return r.stdout;
 }
@@ -93,7 +98,7 @@ async function migrate(c: Config, a: Args): Promise<void> {
   const dry = has(a, "dry-run"), keep = has(a, "keep-on-main"), force = has(a, "force");
   const ref = mainRef(c), B = boardDir(c), cfgTarget = join(c.home, CONFIG);
   // Every write to a legacy board takes "merge-main": while it is held, nothing lands on the board between import and removal.
-  const release = dry ? () => {} : await locksOf(c).take("merge-main", Infinity, "board migrate", { queue: true, expect: BOARD_EDIT });
+  const release = dry ? () => {} : await locksOf(c).take("merge-main", Infinity, "board migrate", { queue: true });
   try {
     gitOk(c.repo, "fetch", "-q", c.remote, c.branch);
     const sha = gitOk(c.repo, "rev-parse", ref).trim();

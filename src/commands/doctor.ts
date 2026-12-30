@@ -1,53 +1,78 @@
 // vixtab doctor — check everything VixTab relies on, with the fix for each problem.
 import { accessSync, constants, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { has, parseArgs } from "../core/args.ts";
+import { type Options, has, parseArgs } from "../core/args.ts";
 import { boardDir, isLegacy, legacyNotice, readBoardFile } from "../core/boardstore.ts";
 import { EXTENSION_ID, LEGACY_EXTENSION_ID, WINDOWS, windows } from "../core/bridge.ts";
 import { findClaudeBinary, folderTrusted, sessionsDir } from "../core/claude.ts";
 import { currentScope, globalSkillsDir, projectSkillsDir, skillsStatus } from "../core/skills.ts";
 import { importCheck } from "../core/transcript.ts";
 import { type Config, loadConfig, mainRef } from "../core/config.ts";
-import { fetchMain } from "../core/mainline.ts";
-import { ancestors } from "../core/proc.ts";
+import { configAway } from "../core/confignow.ts";
+import { fetchMain } from "../core/maingit.ts";
 import { measure } from "../core/resources.ts";
-import { run } from "../core/run.ts";
+import { envFiles } from "../core/dotenv.ts";
+import { gitSaid } from "../core/gitstart.ts";
+import { passedBy } from "../core/program.ts";
+import { git, gitBash, run } from "../core/run.ts";
 import { localTime, overLimit, overLine, readUsage, shortLine, usageLimit } from "../core/usage.ts";
 import { native, samePath } from "../core/util.ts";
+import { installedExtensionVersions } from "../core/versions.ts";
+import { allReturned, pending, returnedLine } from "../core/handover.ts";
+import { inTheWay, whereTests } from "../core/checkout.ts";
+import { eachOnce, readVerify, redText } from "../core/verifystate.ts";
 import { platform } from "../platform/index.ts";
 import { VERSION } from "../version.ts";
-import { BIN_DIR } from "./setup.ts";
-import { installedExtensionVersions } from "./status.ts";
+import { binDir, cliVersion, installedCli, isThisProgram } from "../core/installed.ts";
+import { cpuGroupsCheck } from "../core/cpugroups.ts";
 import { type Check, capCheck, checkLine, headlessChecks, isHeadless } from "../core/headless.ts";
 import { packageCacheChecks, rustCheck } from "../core/pkgcache.ts";
-import { worktreeCheck } from "./worktree.ts";
+import { flakyWarnings } from "../core/retry.ts";
+import { Tree, uncoveredTestFiles } from "../core/testcache.ts";
+import { stepsHint } from "../core/testdetect.ts";
+import { depsWarnings, observeWarnings, splitHints } from "../core/teststats.ts";
+import { gateWorktreeCheck, worktreeCheck } from "./worktree.ts";
+
+export const OPTIONS: Options = {
+  "": "--brief --json --headless",
+};
 
 export async function doctor(argv: string[]): Promise<void> {
-  const a = parseArgs(argv);
+  const a = parseArgs(argv, OPTIONS[""]);
   const out: Check[] = [];
   const add = (status: Check["status"], name: string, detail: string, fix?: string) => out.push({ status, name, detail, fix });
 
   add("OK", "vixtab", `${VERSION} on ${platform.id} (${process.arch}), Bun ${Bun.version}`);
   const g = run(["git", "--version"]);
-  g.code === 0 ? add("OK", "git", g.out.trim()) : add("FAIL", "git", "not found", "install git and put it on PATH");
+  g.code === 0 ? add("OK", "git", [g.out.trim(), gitSaid(gitBash())].filter(Boolean).join(", ")) : add("FAIL", "git", "not found", "install git and put it on PATH");
+  const passed = passedBy().map((d) => (d ? JSON.stringify(d) : "an empty entry"));
+  if (passed.length) add("WARN", "PATH", `${passed.join(", ")}: another folder wherever it is read. VixTab does not look there for git, bash and what else it starts for itself, nor do those`, "take it out of the PATH");
+  const files = envFiles();
+  if (files.length) add("OK", "env", `${files.join(", ")}: for the project's own commands (test steps, setup, what stands after --), not for VixTab, its git and its Claude sessions`);
 
+  const repoLine = (c: Config) => {
+    const away = configAway(c), r = git(c.repo, "rev-parse", "--git-dir"); // one of another user is refused by git, and by nobody before it
+    if (r.code !== 0) add("FAIL", "repo", `${native(c.repo)}: ${r.err.trim().split("\n")[0]}`, /^\s*(git config .+)$/m.exec(r.err)?.[1] ?? "see what git status says there");
+    else if (away) add("FAIL", "repo", `${native(c.repo)}: ${away}`, "put it back: nothing is merged without it");
+    else add("OK", "repo", `${native(c.repo)}${c.configFile ? `, config ${native(c.configFile)}` : " (no vixtab.config.json: defaults)"}`);
+  };
   if (isHeadless(a)) {
     // A runner without VS Code: no extension, tab, trust or skills checks; the CLI, its login, the folders, the remote.
     add("OK", "mode", `headless (${has(a, "headless") ? "--headless" : "no VS Code installed"}): no VS Code checks`);
     let hc: Config | null = null;
     try {
       hc = loadConfig();
-      add("OK", "repo", `${native(hc.repo)}${hc.configFile ? `, config ${native(hc.configFile)}` : " (no vixtab.config.json: defaults)"}`);
+      repoLine(hc);
     } catch {}
     out.push(...(await headlessChecks(hc)));
-    if (hc) out.push(...lightChecks(hc));
+    if (hc) out.push(...lightChecks(hc, !has(a, "brief")));
     return report(a, out, true);
   }
 
   let c: Config | null = null;
   try {
     c = loadConfig();
-    add("OK", "repo", `${native(c.repo)}${c.configFile ? `, config ${native(c.configFile)}` : " (no vixtab.config.json: defaults)"}`);
+    repoLine(c);
   } catch (e) {
     add("WARN", "repo", String((e as Error).message).split("\n")[0], "run vixtab inside your project");
   }
@@ -64,7 +89,7 @@ export async function doctor(argv: string[]): Promise<void> {
     } catch {
       add("FAIL", "home", `${native(probe)} is not writable`, "set \"home\" in vixtab.config.json or VIXTAB_HOME");
     }
-    out.push(...lightChecks(c));
+    out.push(...lightChecks(c, !has(a, "brief")));
     // Sessions are created only for folders open in a VS Code window running VixTab (VS Code trusts them): no CLI trust prompt.
     const inWindow = windows().some((w) => w.folders.some((f) => samePath(f, c!.repo)));
     const t = folderTrusted(c.repo);
@@ -87,7 +112,7 @@ export async function doctor(argv: string[]): Promise<void> {
   if (!ws.length) add("FAIL", "extension", `no VS Code window has registered in ${native(WINDOWS)}`, "install the VixTab extension (it registers on startup), then reload the window");
   else {
     const pids = new Set(ws.map((w) => w.pid));
-    const inside = process.env.VIXTAB_EXT_HOST_PID ?? ancestors(process.pid, platform.processes()).find((p) => pids.has(p));
+    const inside = process.env.VIXTAB_EXT_HOST_PID ?? platform.ancestorPids(process.pid).find((p) => pids.has(p));
     add(inside ? "OK" : "WARN", "extension", `${ws.length} window(s): ${ws.map((w) => `${w.pid} v${w.version}`).join(", ")}${inside ? `; this process runs in window ${inside}` : ""}`, inside ? undefined : "run inside a Claude Code session or terminal of VS Code, or set VIXTAB_EXT_HOST_PID");
   }
   const legacy = installedExtensionVersions(LEGACY_EXTENSION_ID);
@@ -95,7 +120,10 @@ export async function doctor(argv: string[]): Promise<void> {
 
   // Skills follow the scope: every project (~/.claude/skills) or only the orchestrated repositories (<repo>/.claude/skills).
   const scope = currentScope();
-  const notOk = (dir: string) => skillsStatus(dir).filter((s) => s.state === "missing" || s.state === "outdated");
+  // "outdated" compares with this program's skills: meaningless when another CLI is installed, whose version counts instead.
+  const cli = installedCli();
+  const other = cli !== null && !isThisProgram(cli);
+  const notOk = (dir: string) => skillsStatus(dir).filter((s) => s.state === "missing" || (!other && s.state === "outdated"));
   if (scope === "global") {
     const b = notOk(globalSkillsDir());
     b.length
@@ -112,10 +140,39 @@ export async function doctor(argv: string[]): Promise<void> {
     if (global.length)
       add("WARN", "skills", `scope project, but ${global.map((s) => s.name).join(", ")} still in ${native(globalSkillsDir())}: every project sees them`, "vixtab skills remove --global");
   }
-  const shim = join(BIN_DIR, `vixtab${platform.exeSuffix}`);
-  existsSync(shim) || existsSync(join(BIN_DIR, "vixtab")) ? add("OK", "cli", native(shim)) : add("FAIL", "cli", `${native(shim)} missing (the skills call it)`, "vixtab setup --bin");
+  if (cli) {
+    const version = cliVersion(cli);
+    const dirs = [[globalSkillsDir(), " --global"], ...(c ? [[projectSkillsDir(c.repo), ""]] : [])];
+    for (const [dir, flag] of dirs) {
+      const off = skillsStatus(dir).filter((s) => s.state !== "missing" && s.state !== "edited" && s.version !== version);
+      if (off.length)
+        add("WARN", "skills", `${off.map((s) => `${s.name} ${s.version ?? "(unstamped)"}`).join(", ")} in ${native(dir)}, but the installed CLI they call is ${version}`, `${native(cli)} skills install${flag}`);
+    }
+  }
+  cli ? add("OK", "cli", native(cli)) : add("FAIL", "cli", `${native(join(binDir(), `vixtab${platform.exeSuffix}`))} missing (the skills call it)`, "vixtab setup --bin");
 
   out.push(capCheck(c));
+  if (c) {
+    try {
+      const unc = uncoveredTestFiles(c, new Tree(c.repo));
+      if (unc.length) add("WARN", "tests", `${unc.length} test file${unc.length > 1 ? "s" : ""} in no step: ${unc.slice(0, 10).join(", ")}${unc.length > 10 ? `, … and ${unc.length - 10} more` : ""}`, 'add them to a step\'s files, or a catch-all step; tests.testFiles: [] turns the check off');
+    } catch {} // a warning only
+    // No steps: what vixtab init would write for this project.
+    try {
+      const h = stepsHint(c);
+      if (h) add("WARN", "tests", h.detail, h.fix);
+    } catch {}
+    for (const w of observeWarnings(c)) add("WARN", "tests", w, "see Observed dependencies in the README");
+    for (const l of c.ignored) add("WARN", "config", l);
+    for (const r of eachOnce(readVerify(c).red)) add("WARN", "main", redText(r), "fix it, or revert the commit that broke it; merges run it until it is green");
+    // Slow tests: a step that would run faster split, a deps target few test files read (vixtab test prints them once a day).
+    try {
+      for (const h of splitHints(c, c.repo)) add("WARN", "tests", h, "parts run at the same time: only for test files that share no ports or temporary folders");
+    } catch {}
+    try {
+      for (const w of depsWarnings(c, c.repo)) add("WARN", "tests", w, "vixtab test --suggest-deps prints a narrower deps object to paste");
+    } catch {}
+  }
   if (c) {
     const gate = await measure({ minFreeMB: c.sessions.minFreeRamMB, maxRam: c.sessions.maxRam, maxSwapMB: c.sessions.maxSwapMB, maxCommit: c.sessions.maxCommit, maxCpu: c.sessions.maxCpu });
     add(gate.missing.length ? "WARN" : "OK", "gate", `${gate.line}${gate.missing.length ? " — closed: " + gate.missing.join("; ") : " — new sessions can open"}`);
@@ -138,11 +195,23 @@ export async function doctor(argv: string[]): Promise<void> {
   report(a, out);
 }
 
+/** Tickets that came back from the merge worker, and whether tickets are tested together (else what is in the way). */
+function mergeChecks(c: Config): Check[] {
+  const own = inTheWay(c, pending(c).map((h) => h.how.command)), all = own.some((v) => !v.of), name = "merges";
+  return [
+    ...allReturned(c).map((o): Check => ({ status: "WARN", name, detail: returnedLine(o), fix: `its session corrects it and hands it over again (vixtab ticket show ${o.id})` })),
+    ...own.map((v): Check => ({ status: v.fix ? "WARN" : "OK", name, detail: `${v.of && `${v.of}: `}${v.state === "own" ? "one ticket at a time, each tested in its own worktree: " : ""}${v.why}`, ...(v.fix ? { fix: v.fix } : {}) })),
+    ...(all ? [] : [{ status: "OK" as const, name, detail: whereTests(c).state === "gate" ? "what is handed over is tested together, in the gate worktree" : "tested together from the first time that 2 tickets wait: no run has passed in a clean checkout yet" }]),
+  ];
+}
+
 /**
  * Light worktrees: packages hardlinked from a cache on the worktrees' volume, Rust builds shared between worktrees, no
- * leftover worktrees piling up. Cheap (no size scans): --brief runs them before every batch. Never fails doctor itself.
+ * leftover worktrees piling up, merges (returned tickets, batches), the gate worktree, tests that keep needing a retry on timeouts (flaky.jsonl: 3 retries
+ * in 7 days). Cheap (no size scans): --brief runs them before every batch; only `sizes` (not --brief) measures the gate
+ * worktree. Never fails doctor itself.
  */
-function lightChecks(c: Config): Check[] {
+export function lightChecks(c: Config, sizes: boolean): Check[] {
   const out: Check[] = [];
   const guard = (name: string, f: () => Check[]) => {
     try {
@@ -151,9 +220,13 @@ function lightChecks(c: Config): Check[] {
       out.push({ status: "WARN", name, detail: `check failed: ${String((e as Error)?.message ?? e).split("\n")[0]}` });
     }
   };
+  guard("cpu groups", () => [cpuGroupsCheck()].filter((x): x is Check => !!x));
   guard("pkg cache", () => packageCacheChecks(c));
   guard("rust", () => [rustCheck(c)].filter((x): x is Check => !!x));
   guard("worktrees", () => [worktreeCheck(c)]);
+  guard("merges", () => mergeChecks(c));
+  guard("gate worktree", () => [gateWorktreeCheck(c, sizes)].filter((x): x is Check => !!x));
+  guard("flaky", () => flakyWarnings(c.home).map((detail): Check => ({ status: "WARN", name: "flaky", detail, fix: "vixtab flaky lists every retried test" })));
   return out;
 }
 

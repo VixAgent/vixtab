@@ -1,79 +1,147 @@
-// Writing to the main branch. Every write goes through the "merge-main" lock, so sessions never rebase and push at once.
-// The lock is taken in arrival order (a queue, see locks.ts): a merge that waits is never overtaken by later ones.
-//  - pushFromWorktree: rebase a ticket branch on main, optionally run tests, push; then, still under the lock, `afterPush`
-//    (ticket merge's merged event). With a test command the tests run first WITHOUT the lock (the pre phase: merges of
-//    several tickets test at once); under the lock they run again only when main or the branch moved meanwhile. On a legacy board, ticket done writes the status cells into the worktree by
-//    `afterRebase`, AFTER the rebase, so two tickets finished at the same moment never conflict on adjacent board rows.
-//    Ticket done on a private board does not come here: its code is already on main (checked), so it only edits the board.
-//  - commitOnMain: legacy-board edits (new ticket, question, answer, release) and `board migrate`'s removal of a legacy board,
-//    committed straight onto main with git plumbing and a temporary index: no checkout at all, fast even in huge repositories.
-// Every git step checks its exit status. Fetch and push try again while the remote cannot be reached (gitRemote); a step that
-// still fails stops the command with the git command and its message (exit NETWORK_EXIT when the remote was unreachable),
-// and the lock is released on the way out.
-// Each run of a merge's test command (gateTests) first waits for a heavy slot of the machine (merge.heavy, src/core/heavy.ts),
-// so a burst of finished tickets of every project does not start more test runs than the machine holds; it runs at low CPU
-// priority, capped by merge.mem when set. The locked phase is the project's critical path: its tests take a reserved slot at
-// once (merge.lockedSlot) and run at normal priority (merge.lockedPriority). The line for the lock: src/core/mergequeue.ts.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { setPriority, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join } from "node:path";
+// What the merge worker (batch.ts), ticket finish --push-branch, vixtab gate and the verification of main share: a worktree's
+// state before a merge, the selection and environment of a test run, the run itself (gateRun: through the test cache, in a
+// heavy slot, retried on timeouts under load), its timings; and the one push to main that is no merge: a legacy board's done.
+//  - Each run (gateTests) first waits for a heavy slot of the machine (merge.heavy, src/core/heavy.ts), at low CPU priority,
+//    capped by merge.mem when set; it holds no lock meanwhile.
+//  - Through the test cache (src/core/testcache.ts): with `tests` configured, the cached steps (a unit green on identical
+//    inputs — in the session, another worktree, a batch before — does not run again); else the test command keyed on the
+//    whole tree. A full run (--full, vixtab gate --full) runs everything and refreshes the records. What the cache and a
+//    selection skip wrongly, the verification of main finds afterwards (src/core/verify.ts).
+//  - merge.retry (src/core/retry.ts): a run red only on timeouts while the machine was under load runs its timed-out tests
+//    once more — the cached steps inside runCachedTests, a whole command here (merge.retry.whole) — as the phase tests-retry.
+//  - commitOnMain (maingit.ts): legacy-board edits, committed straight onto main with git plumbing: no checkout at all.
+// Fetch and push try again while the remote cannot be reached (gitRemote); a git step that still fails stops the command with
+// git's message (exit NETWORK_EXIT when the remote was unreachable).
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { setPriority } from "node:os";
+import { basename, dirname, join } from "node:path";
 import { platform } from "../platform/index.ts";
-import { type Config, mainRef } from "./config.ts";
-import { type HeavyRelease, SLOT_ENV, inheritedSlot, slotMarker, takeHeavySlot, takeLockedSlot } from "./heavy.ts";
-import { Locks } from "./locks.ts";
-import { BOARD_EDIT, MERGE_LOCK, type QueueInfo, SHORT_HOLD_MS, expectedLockedMs, newQueueInfo, recordLockedRun, takeMergeLock } from "./mergequeue.ts";
-import { type RunBox, git, gitOk, gitRemote, gitRemoteOk, remoteFailure, run, runBounded, unreachable, withPipefail } from "./run.ts";
-import { IS_WIN, VixError, fail, fmtLimit, fmtMB, fmtSec, native, parseDurationSec } from "./util.ts";
-
-export const locksOf = (c: Config) => new Locks(c.locks);
-/** One fetch of main, its result for the caller to check (doctor, wait): no retries. */
-export const fetchMain = (c: Config) => git(c.repo, "fetch", "-q", c.remote, c.branch);
-/** Fetch main, trying again while the remote cannot be reached; throws when it still fails (NETWORK_EXIT when unreachable). */
-export const fetchMainOk = (c: Config, cwd = c.repo, after = "") => void gitRemoteOk(cwd, ["fetch", "-q", c.remote, c.branch], after);
+import { type Config, type TestStep, mainRef } from "./config.ts";
+import { inCpuGroup, runCpus } from "./cpugroups.ts";
+import { fmtDuration } from "./format.ts";
+import { type HeavyRelease, type SlotCpus, type SlotWork, inheritedSlot, setCpusEnv, takeHeavySlot } from "./heavy.ts";
+import { SLOT_ENV, slotMarker } from "./heavyenv.ts";
+import { ConflictError, MERGE_LOCK, fetchMainOk, locksOf } from "./maingit.ts";
+import { type Progress, readStepHistory, remainingMs } from "./progress.ts";
+import { type InRun, type SaidRed, type SameRun, aboutOf, byRun, redOfRun, saidOf, unitsOfRun } from "./redrun.ts";
+import { which } from "./program.ts";
+import { type RunBox, commandAfterDashes, commandText, git, gitDirs, gitOk, gitRemoteOk, printTee, refAt, runBounded, shellCommand, withPipefail } from "./run.ts";
+import { overCap } from "./resources.ts";
+import { type Selection, fillPackages, fullSelection, lockedSelection, select, selectionLine, treeAt } from "./select.ts";
+import {
+  type RetryRecord, type RetryTiming, OutputWatch, cpuAvgSince, cpuClock, failureList, loadOf, recordFlaky, retryLabel, retryLine, retryRecord, retryVerdict, timeoutRegex,
+} from "./retry.ts";
+import { type CachePreview, type CachedTestsResult, type Final, type GreenRecord, Planner, LOST, type StepSlot, type TreeGate, type UnitOutcome, cachePreview, neededHere, quickUnits, recordOrigin, redBelow, runCachedTests, ticketOf, treeGate, uncoveredLine, uncoveredTestFiles, wholeTreeStep } from "./testcache.ts";
+import { ignoredInTheWay } from "./ticketwt.ts";
+import { type RedTest, learnedAmong, readVerify, redSince } from "./verifystate.ts";
+import { IS_WIN, VixError, fail, fmtLimit, fmtMB, fmtSec, native } from "./util.ts";
 
 /** A rebase stopped half way in worktree W (a conflict): git's rebase-merge or rebase-apply folder is there. */
-export const rebasing = (W: string) =>
-  ["rebase-merge", "rebase-apply"].some((p) => {
-    const at = git(W, "rev-parse", "--git-path", p).out.trim();
-    return !!at && existsSync(isAbsolute(at) ? at : join(W, at));
-  });
+export function rebasing(W: string): boolean {
+  try {
+    return ["rebase-merge", "rebase-apply"].some((p) => existsSync(join(gitDirs(W).dir, p)));
+  } catch {
+    return false; // no repository git knows
+  }
+}
+
+/**
+ * What a push from worktree W would leave out: tracked files changed (staged or not) and untracked files git does not
+ * ignore (.gitignore, .git/info/exclude — where claim puts the files VixTab writes into a worktree). A test run sees both, a
+ * push of HEAD neither. Both lists empty: what is tested is what is pushed.
+ */
+export function worktreeDirt(W: string): { changed: string[]; untracked: string[] } {
+  const parts = gitOk(W, "status", "--porcelain=v1", "-z", "--untracked-files=normal").split("\0");
+  const changed: string[] = [], untracked: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const e = parts[i];
+    if (e.length < 4) continue;
+    if (e.startsWith("??")) untracked.push(e.slice(3));
+    else if (e.startsWith("!!")) continue;
+    else {
+      changed.push(e.slice(3));
+      if (/[RC]/.test(e.slice(0, 2))) i++; // -z: a rename's or copy's source path is the next field
+    }
+  }
+  return { changed, untracked };
+}
+const someFiles = (fs: string[]) => fs.slice(0, 10).join(", ") + (fs.length > 10 ? ` (+${fs.length - 10} more)` : "");
+/** Why worktree W cannot be merged as it is (worktreeDirt), or null when it can. */
+export function dirtReason(W: string): string | null {
+  const d = worktreeDirt(W);
+  if (d.changed.length) return `the worktree has uncommitted changes (${someFiles(d.changed)})`;
+  if (d.untracked.length)
+    return `the worktree has untracked files that git does not ignore (${someFiles(d.untracked)}): the tests would see them, the push would not — commit them, or ignore them in .gitignore / .git/info/exclude`;
+  return null;
+}
+
+/**
+ * Why the commits of worktree W up to `head` cannot be put on `onto` in it (ignoredInTheWay, or `files` of these), or null when they can. On top of it already, they
+ * stay as they are and git touches nothing: so a session gets there by itself.
+ */
+export function rebaseLoses(c: Config, W: string, onto: string, head: string, files = ignoredInTheWay(W, onto, head)): string | null {
+  if (!files.length || (git(W, "merge-base", "--is-ancestor", onto, head).code === 0 && !gitOk(W, "rev-list", "--merges", "-1", `${onto}..${head}`).trim())) return null;
+  return `${native(W)} has files that git ignores there and that ${c.branch} or a commit of the ticket holds (${someFiles(files)}): a rebase would overwrite them — move them away, run git rebase ${mainRef(c)} there, and put back those that git still ignores`;
+}
 
 /** Exit code of a merge whose test command ran past its time limit (merge.testTimeout): it was stopped, nothing was pushed. */
 export const TEST_TIMEOUT_EXIT = 124;
 
 /** How long each step of a merge took, in ms; null = the step did not run. */
 export type MergeTimings = {
-  start: number;
-  /** Waiting for a heavy slot of the machine, both phases together; not part of pre and locked. null: no slot asked for. */
+  /** Waiting for a heavy slot of the machine; not part of pre and locked. null: no slot asked for. */
   waitSlot: number | null;
-  /** The phase before the lock: fetch, rebase, tests. */
-  pre: number | null;
+  /** From the hand-over until its batch began. */
   waitLock: number | null;
-  /** The re-test under the lock (rebase, tests); null with lockedSkipped when main and the branch had not moved. */
+  /** Tests without the merge lock, and under it (main had moved while the first ran); a red run's search for the ticket is not in them. */
+  pre: number | null;
   locked: number | null;
-  lockedSkipped: boolean;
+  /** What their tests were under merge.select ("affected 3/45", "full", "docs", "skipped"); null: not set. */
+  preKind: string | null;
+  lockedKind: string | null;
+  /** What the test cache saved ("3/29 run", "already green"); null: no cache, or a whole-tree run that ran. */
+  preRun: string | null;
+  lockedRun: string | null;
+  /** The retries on timeouts under load (merge.retry), part of the time; null: none. */
+  preRetry: RetryTiming | null;
+  lockedRetry: RetryTiming | null;
+  /** The setup command in the gate worktree; null: it did not run. */
+  setup: number | null;
+  /** Looking for the ticket that made a test red (tests-find). */
+  find: number | null;
+  /** merge.final; null: it did not run. */
+  final: number | null;
   push: number | null;
   total: number | null;
 };
-export const newTimings = (): MergeTimings => ({ start: Date.now(), waitSlot: null, pre: null, waitLock: null, locked: null, lockedSkipped: false, push: null, total: null });
-/** The timings in whole seconds, for the merged / failed event. */
+export const newTimings = (): MergeTimings => ({
+  waitSlot: null, waitLock: null, pre: null, locked: null, preKind: null, lockedKind: null, preRun: null, lockedRun: null, preRetry: null, lockedRetry: null, setup: null,
+  find: null, final: null, push: null, total: null,
+});
+/** The timings in whole seconds, for the merged / failed event (setup, find and final only when they ran). */
 export const timingSeconds = (t: MergeTimings) => {
   const s = (ms: number | null) => (ms === null ? null : Math.round(ms / 1000));
-  return { waitSlot: s(t.waitSlot), pre: s(t.pre), waitLock: s(t.waitLock), locked: s(t.locked), push: s(t.push), total: s(t.total ?? Date.now() - t.start) };
+  const ran = (["setup", "find", "final"] as const).filter((k) => t[k] !== null).map((k) => [k, s(t[k])]);
+  return { waitSlot: s(t.waitSlot), pre: s(t.pre), waitLock: s(t.waitLock), locked: s(t.locked), ...Object.fromEntries(ran), push: s(t.push), total: s(t.total) };
 };
 /**
- * One line: "merge timings: wait-slot 1m10s, tests-pre 12m04s, wait-lock 3m12s, tests-locked skipped (main unchanged),
- * push 4s, total 16m32s".
+ * One line: "merge timings: wait-batch 3m12s, wait-slot 1m10s, tests-pre 12m04s (3/29 run), push 4s, total 16m32s". Under
+ * merge.select a phase says what it ran ("affected 3/45"), one that retried timeouts under load says that too.
  */
 export function timingsLine(t: MergeTimings): string {
   const f = (ms: number) => fmtSec(ms / 1000), out: string[] = [];
-  if (t.waitSlot !== null) out.push(`wait-slot ${f(t.waitSlot)}`);
-  if (t.pre !== null) out.push(`tests-pre ${f(t.pre)}`);
-  if (t.waitLock !== null) out.push(`wait-lock ${f(t.waitLock)}`);
-  if (t.lockedSkipped) out.push("tests-locked skipped (main unchanged)");
-  else if (t.locked !== null) out.push(`tests-locked ${f(t.locked)}`);
-  if (t.push !== null) out.push(`push ${f(t.push)}`);
-  out.push(`total ${f(t.total ?? Date.now() - t.start)}`);
+  const add = (name: string, ms: number | null, ...k: (string | null)[]) => {
+    if (ms !== null) out.push(`${name} ${f(ms)}${k.some(Boolean) ? ` (${k.filter(Boolean).join(", ")})` : ""}`);
+  };
+  add("wait-batch", t.waitLock);
+  add("wait-slot", t.waitSlot);
+  add("setup", t.setup);
+  add("tests-pre", t.pre, t.preKind, t.preRun, t.preRetry && retryLabel(t.preRetry));
+  add("tests-locked", t.locked, t.lockedKind, t.lockedRun, t.lockedRetry && retryLabel(t.lockedRetry));
+  add("tests-find", t.find);
+  add("final", t.final);
+  add("push", t.push);
+  add("total", t.total);
   return `merge timings: ${out.join(", ")}`;
 }
 
@@ -82,156 +150,581 @@ export type TestRun = {
   phase: "pre" | "locked";
   /** The main commit the worktree was just rebased on (VIXTAB_BASE; VIXTAB_CHANGED_FILES lists the changes against it). */
   base: string;
-  /** The commit that passed the pre phase, when the locked phase tests again (VIXTAB_TESTED). */
+  /** The commit that passed when main moved and the tests run again under the lock (VIXTAB_TESTED). */
   tested?: string;
   timeoutSec: number;
   toStderr?: boolean;
   /** VIXTAB_HEAVY_SLOT for the command: the slot this run holds (otherwise the variable passes through as it is). */
   slot?: string;
+  /**
+   * The CPUs of the slot this run took itself: VIXTAB_HEAVY_CPUS is set when they were declared, removed when not. Absent (no
+   * slot of its own: inside an inherited one, or no slot at all): the variable passes through as it is.
+   */
+  cpus?: SlotCpus;
   /** Low priority and the memory cap of the run, for its final command line (testBox). */
   box?: (cmd: string[]) => RunBox;
+  /** What merge.select chose for this run: VIXTAB_SELECTION and, for affected, the packages (null: not set, no variables). */
+  selection?: Selection | null;
+  /** Each line of the run's stdout (which then goes through a pipe, passed on unchanged): the progress record's steps. */
+  onLine?: (line: string) => void;
+  /** merge.final's run: VIXTAB_FINAL=1 (otherwise the variable is removed). */
+  final?: boolean;
+  /** The run is not in the ticket's worktree (the gate worktree): VIXTAB_WORKTREE is set to where it runs. */
+  worktree?: string;
+  /** Gets every line of the run's stdout and stderr (a whole retry's output watch, merge.retry.whole). */
+  capture?: (line: string) => void;
+  /** A batch of several tickets: VIXTAB_TRAIN = their ids, newline-separated, in order (otherwise removed). */
+  train?: string[];
+  /** Stops the run and everything it started. */
+  signal?: AbortSignal;
+  /** Tests this merge found red on main (CachedTestsOptions.mainRed). */
+  mainRed?: RedTest[];
+  /** false: what is known red on main counts as red too (CachedTestsOptions.knownRed). */
+  knownRed?: boolean;
+  /** The private variables of the worktree it runs in (ports.ts): the merge worker has no session's environment. */
+  vars?: Record<string, string>;
 };
+/** A test file (unit "": a step without files) that failed otherwise than it does on main; tests, below: RedTest; slow, inputs, noted: UnitOutcome. */
+export type FailedUnit = SaidRed & InRun;
 
+/** What changedNames found for the last pairs of commits: what lies between 2 commits never changes. */
+const between = new Map<string, string[]>();
+/** The files the branch of worktree W changes against `base` (added, modified, deleted; a rename as its old and new path). */
+export function changedNames(W: string, base: string): string[] {
+  const head = refAt(W, "HEAD"), pair = `${base}...${head}`, named = /^([0-9a-f]{40}|[0-9a-f]{64})\.\.\.[0-9a-f]+$/.test(pair); // base may be a name, which moves
+  if (named && base === head) return [];
+  const was = named ? between.get(pair) : undefined;
+  if (was) return [...was];
+  const is = gitOk(W, "diff", "--name-only", "--no-renames", "-z", head ? pair : `${base}...HEAD`).split("\0").filter(Boolean);
+  for (const old of [...between.keys()].slice(0, -20)) between.delete(old); // a worker lives long
+  if (named) between.set(pair, is);
+  return [...is];
+}
 /**
- * The file that lists, one per line, the files the branch changes against `base` (added, modified, deleted; a renamed file
- * as its old and its new path). It lives in the worktree's own git folder, outside the tracked tree; each run rewrites it.
+ * The file that lists, one per line, the files the branch changes against `base` (changedNames). It lives in the worktree's
+ * own git folder, outside the tracked tree; each run rewrites it.
  */
 export function changedFilesList(W: string, base: string): string {
-  const file = gitOk(W, "rev-parse", "--path-format=absolute", "--git-path", "vixtab/changed-files").trim();
-  const names = gitOk(W, "diff", "--name-only", "--no-renames", "-z", `${base}...HEAD`).split("\0").filter(Boolean);
+  const file = `${gitDirs(W).dir}/vixtab/changed-files`;
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, names.map((n) => `${n}\n`).join(""));
+  writeFileSync(file, changedNames(W, base).map((n) => `${n}\n`).join(""));
   return file;
 }
 
+/** The variables of merge.select; a test run sets them from its selection, or removes them (never a parent's stale values). */
+export const SELECT_VARS = ["VIXTAB_SELECTION", "VIXTAB_AFFECTED_PACKAGES", "VIXTAB_AFFECTED_DIRS"] as const;
+
 /**
- * The file a pre run may write the expected length of its locked re-run into (VIXTAB_LOCKED_ESTIMATE): a duration such as
- * 15, 15s, 2m. In the worktree's own git folder, removed before each pre run.
+ * What a test run of worktree W (on `base`) needs under merge.select; null when it is not set (the test command in full).
+ * `full` (--full) makes it full, and so does a changed file that a red test on main taught to be a dependency
+ * (learned-deps.json) when the selection would leave that test out. `since`: what passed before main moved, its selection and
+ * the main it was on: then main's changes since count too (lockedSelection). Never throws: when the selection cannot be computed
+ * it is full, with why.
  */
-const estimateFile = (W: string) => gitOk(W, "rev-parse", "--path-format=absolute", "--git-path", "vixtab/locked-estimate").trim();
-/** What the last pre run declared about its locked re-run, in ms; null: nothing (or not a duration). */
-export function declaredEstimateMs(W: string): number | null {
+export function selectionOf(c: Config, W: string, base: string, o: { full?: boolean; since?: { pre: Selection; main: string; changed: boolean } } = {}): Selection | null {
+  const cfg = c.merge.select;
+  if (!cfg) return null;
+  let s: Selection;
   try {
-    const sec = parseDurationSec(readFileSync(estimateFile(W), "utf8").trim());
-    return sec === null ? null : sec * 1000;
-  } catch {
-    return null;
+    const files = changedNames(W, base);
+    if (o.since) {
+      const moved = gitOk(W, "diff", "--name-only", "--no-renames", "-z", o.since.main, base).split("\0").filter(Boolean);
+      return withLearned(c, lockedSelection(cfg, o.since.pre, files, moved, o.since.changed, treeAt(W)), [...files, ...moved]);
+    }
+    s = withLearned(c, select(cfg, files, treeAt(W)), files);
+  } catch (e) {
+    s = fullSelection(`selection failed: ${(e instanceof Error ? e.message : String(e)).split("\n")[0]}`);
   }
+  return o.full ? { ...s, ...whole("--full"), forced: true } : s;
+}
+const whole = (reason: string) => ({ kind: "full" as const, reason, packages: [], dirs: [], changed: [] });
+/**
+ * A selection that runs no unit of the project's `tests` (skip, docs) or only some packages' command knows nothing of the
+ * learned dependencies: full when one of `files` is one. An affected selection with `tests` plans every unit anyway.
+ */
+function withLearned(c: Config, s: Selection, files: string[]): Selection {
+  const why = s.kind === "full" || (s.kind === "affected" && c.tests) ? null : learnedAmong(c, files);
+  return why ? { ...s, ...whole(why) } : s;
 }
 
 /**
- * Run the test command once, in worktree W, with VIXTAB_PHASE, VIXTAB_BASE, VIXTAB_TESTED and VIXTAB_CHANGED_FILES set (so a
- * project's gate can test less), within the time limit. The one place a merge runs its tests. A pre run also gets
- * VIXTAB_LOCKED_ESTIMATE: a file where it may say how long its run under the lock would take (the merge line's order).
+ * The command a selection runs: docs → merge.select.docs; affected → merge.select.affected with {packages} and
+ * {packages:<prefix>} filled in (fillPackages), else `test`; full (or no merge.select) → `test`.
  */
-export async function runTestCommand(W: string, test: string[], r: TestRun): Promise<{ code: number; timedOut: boolean }> {
+export function selectedCommand(c: Config, test: string[], s: Selection | null | undefined): string[] {
+  const cfg = c.merge.select;
+  if (!s || !cfg) return test;
+  if (s.kind === "docs" && cfg.docs) return shellCommand(cfg.docs);
+  if (s.kind === "affected" && cfg.affected) return shellCommand(fillPackages(cfg.affected, s.packages));
+  return test;
+}
+
+/**
+ * How a merge's tests go through the test cache (src/core/testcache.ts): `steps` — the project's `tests`, run by the cached
+ * runner, each unit already green on identical inputs skipped; `tree` — one test command keyed on the whole tree (the `test`
+ * string without `tests`, or a command given after `--`), skipped when it is green on this exact tree.
+ */
+export type MergeCache = { kind: "steps"; steps: TestStep[] } | { kind: "tree"; step: TestStep };
+
+/**
+ * The tests of ticket merge / finish and vixtab gate: a command after `--` (keyed on the whole tree, for that command only),
+ * else the project's `tests` (cached steps; `test` stays what a docs check falls back on), else the `test` string keyed on
+ * the whole tree as vixtab test keys it, else none.
+ */
+export function mergeTestsOf(c: Config, rest: string[]): { test: string[]; cache: MergeCache | null } {
+  if (rest.length) return { test: commandAfterDashes(rest), cache: { kind: "tree", step: wholeTreeStep(rest.length === 1 ? rest[0] : rest.join(" ")) } };
+  const test = c.test ? shellCommand(c.test) : [];
+  if (c.tests) return { test, cache: { kind: "steps", steps: c.tests.steps } };
+  return { test, cache: c.test ? { kind: "tree", step: wholeTreeStep(c.test) } : null };
+}
+
+/** What one test run did through the test cache: units run, units already green on identical inputs (a whole tree: 1 unit). */
+export type CacheCounts = { ran: number; cached: number };
+/**
+ * Run the test command once, in worktree W, with VIXTAB_PHASE, VIXTAB_BASE, VIXTAB_TESTED and VIXTAB_CHANGED_FILES set (so a
+ * project's gate can test less), within the time limit. The one place a merge runs its tests.
+ * Under merge.select also VIXTAB_SELECTION (full | affected | docs) and, for affected, VIXTAB_AFFECTED_PACKAGES and
+ * VIXTAB_AFFECTED_DIRS (newline-separated); without it these 3 are removed from the environment. merge.final's run also gets
+ * VIXTAB_FINAL=1 (removed otherwise); a run in the gate worktree gets VIXTAB_WORKTREE set to it.
+ */
+export async function runTestCommand(W: string, test: string[], r: TestRun): Promise<{ code: number; timedOut: boolean; outOfMemory: string | null }> {
+  const env = testEnv(W, r);
+  if (r.slot) env[SLOT_ENV] = r.slot;
+  if (r.cpus) setCpusEnv(env, r.cpus);
+  const cmd = withPipefail(test);
+  return runBounded(cmd, W, env, !!r.toStderr, r.timeoutSec * 1000, r.box?.(cmd), r.onLine, { capture: r.capture, signal: r.signal });
+}
+
+/** The environment of a merge's test run (runTestCommand), without its slot: the cached runner sets that per step. */
+export function testEnv(W: string, r: TestRun): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = {
-    ...process.env, VIXTAB_PHASE: r.phase, VIXTAB_BASE: r.base, VIXTAB_TESTED: r.tested, VIXTAB_CHANGED_FILES: changedFilesList(W, r.base),
+    ...process.env, ...r.vars, VIXTAB_PHASE: r.phase, VIXTAB_BASE: r.base, VIXTAB_TESTED: r.tested, VIXTAB_CHANGED_FILES: changedFilesList(W, r.base),
   };
   if (!r.tested) delete env.VIXTAB_TESTED;
-  delete env.VIXTAB_LOCKED_ESTIMATE;
-  if (r.phase === "pre") {
-    const f = estimateFile(W);
-    rmSync(f, { force: true });
-    env.VIXTAB_LOCKED_ESTIMATE = f;
+  for (const k of SELECT_VARS) delete env[k];
+  const s = r.selection;
+  if (s && s.kind !== "skip") {
+    env.VIXTAB_SELECTION = s.kind;
+    if (s.kind === "affected") Object.assign(env, { VIXTAB_AFFECTED_PACKAGES: s.packages.join("\n"), VIXTAB_AFFECTED_DIRS: s.dirs.join("\n") });
   }
-  if (r.slot) env[SLOT_ENV] = r.slot;
-  const cmd = withPipefail(test);
-  return runBounded(cmd, W, env, !!r.toStderr, r.timeoutSec * 1000, r.box?.(cmd));
+  if (r.final) env.VIXTAB_FINAL = "1";
+  else delete env.VIXTAB_FINAL;
+  if (r.worktree) env.VIXTAB_WORKTREE = r.worktree;
+  if (r.train?.length) env.VIXTAB_TRAIN = r.train.join("\n");
+  else delete env.VIXTAB_TRAIN;
+  return env;
 }
 
 let boxes = 0;
 /**
- * How a merge's test command `cmd` is held besides its slot: low CPU priority (unless `low` is false: the locked phase with
- * merge.lockedPriority "normal"); with merge.mem a memory cap by heavy.cap's mechanism (as vixtab heavy). Linux: the cap's
- * wrappers or nice, which exec the command (its process group, which the timeout stops, stays the same); not low: no nice.
- * Windows: the started process gets BELOW_NORMAL, or NORMAL when not low (what it starts inherits it) and, with a cap, a job
+ * How a merge's test command `cmd` is held besides its slot: low CPU priority; with merge.mem a memory cap by heavy.cap's
+ * mechanism (as vixtab heavy). Linux: the cap's wrappers or nice, which exec the command (its process group, which the timeout
+ * stops, stays the same). Windows: the started process gets BELOW_NORMAL (what it starts inherits it) and, with a cap, a job
  * object with that memory limit, which the timeout terminates before the tree kill.
  */
-export function testBox(c: Config, cmd: string[], low = true): RunBox {
-  const capMB = c.merge.memMB;
+export function testBox(c: Config, cmd: string[]): RunBox {
+  const capMB = c.merge.memMB, RAISES = "merge.mem in vixtab.config.json";
   if (!IS_WIN) {
-    if (capMB) return { argv: platform.cappedArgv(cmd, capMB, c.heavy.cap, low) ?? cmd };
-    return low && Bun.which("nice") ? { argv: ["nice", "-n", "10", ...cmd] } : {};
+    const capped = capMB && platform.cappedArgv(cmd, capMB, c.heavy.cap, true);
+    if (capped) return { argv: capped.argv, outOfMemory: () => overCap(capped.cap, capMB, RAISES) };
+    const nice = which("nice");
+    return nice ? { argv: [nice, "-n", "10", ...cmd] } : {};
   }
   const job = `Local\\vixtab-merge-tests-${process.pid}-${++boxes}`;
   return {
     started: (pid) => {
       try {
-        setPriority(pid, low ? 10 : 0);
+        setPriority(pid, 10);
       } catch {} // ended already
       if (capMB && !platform.contain(pid, job, capMB)) console.error(`  vixtab: the tests could not be put in a job object — not capped at ${fmtMB(capMB)}`);
     },
     stop: (pid) => void (capMB && platform.stopGroup(pid, job, true)),
+    outOfMemory: async () => (capMB ? overCap(job, capMB, RAISES) : null),
   };
 }
 
+/** `atOnce` commands that run at a time in testBox, for the slot that they run in: each has the cap of merge.mem, without one nothing is enforced. */
+export const boxWork = (c: Config, names: string, atOnce: number, size?: SlotWork["size"]): SlotWork =>
+  ({ what: `${names} x${atOnce}`, size, boundMB: c.merge.memMB && platform.capsWhole(c.heavy.cap) ? c.merge.memMB * atOnce : null });
+/** The tests of a merge: its cached steps that run (v), else the test command; final: merge.final runs in the same slot. */
+export const testsWork = (c: Config, v?: CachePreview | null, final = false): SlotWork =>
+  boxWork(c, `merge ${[...(v?.steps ?? ["tests"]), ...(final ? ["final"] : [])].join("+")}`, v?.atOnce ?? 1, v ? { files: v.toRun, of: v.of } : undefined);
+
+/** The cached steps of one gate run: the steps, a full run (noCache), and the planner and preview made before it. */
+export type CachedSteps = {
+  steps: TestStep[]; noCache: boolean; planner: Planner; preview: CachePreview;
+  /** Only these units. everyUnit: CachedTestsOptions. */
+  units?: string[];
+  everyUnit?: boolean;
+  /** CachedTestsOptions. */
+  like?: SameRun;
+  records?: (u: { step: string; unit: string }) => boolean;
+  /** See neededHere. */
+  final?: Final;
+};
+
 /**
- * One run of a merge's test command (pre or locked phase, or ticket finish --push-branch): with `heavy`, first a heavy slot of
- * the machine — none when this merge runs inside a run that holds one (VIXTAB_HEAVY_SLOT) — held until the run ends, red,
- * timed out or thrown. Waiting prints one line with the reason. `lockHeld` (the locked phase, holding "merge-main"): a
- * reserved slot taken at once (merge.lockedSlot; false: it waits for a shared one holding the lock) and normal CPU priority
- * (merge.lockedPriority). The slot's admission counts the run at merge.mem, else heavy.mem. waitedMs: how long it waited,
- * null when it did not wait for a shared slot.
+ * One run of a merge's test command (a batch, or ticket finish --push-branch): with `heavy`, first a heavy slot of the machine
+ * — none when it runs inside a run that holds one (VIXTAB_HEAVY_SLOT) — held until the run ends, red, timed out or thrown;
+ * `held`: a slot the caller holds and gives back itself. Waiting prints one line with the reason. The slot's admission counts
+ * the run at merge.mem, else heavy.mem, and at the project's heavy.cpus (heavy.minCpus); declared CPUs reach the command as
+ * VIXTAB_HEAVY_CPUS (the grant). waitedMs: how long it waited, null when it took no slot. `progress`: the wait is its phase
+ * wait-slot (the reason as detail), the run its phase `phase` (default tests-<pre|locked>) expected to take `expectedMs`, and
+ * the run's ::vixtab-step lines its steps. `cached`: the project's `tests` steps through the cached runner instead of `test`,
+ * with the same environment, time limit, priority and cap; the slot is taken only when the preview has units to run (held
+ * over every step), the phase expects what those units took last time, and each step sets the phase's file counts (ran,
+ * cached: the units; failed: the red ones that main does not have too; units, mute: CachedTestsResult). A retry of a
+ * step's timeouts (merge.retry) is the phase tests-retry, then the run's phase again; retried / retry: what it ran again. outOfMemory: a run came up against its
+ * memory cap (which one, and what raises it): it says nothing about the tests.
+ * Without `cached`: runMs and cpuAvg (the machine's average CPU during the run), for a whole retry's load signal.
  */
 export async function gateTests(
   c: Config,
   W: string,
   test: string[],
   r: TestRun,
-  o: { heavy: boolean; lockHeld?: boolean },
-): Promise<{ code: number; timedOut: boolean; waitedMs: number | null }> {
-  let release: HeavyRelease | null = null, waitedMs: number | null = null;
-  const inside = o.heavy ? inheritedSlot() : null;
-  if (inside) console.log(`   inside heavy slot ${inside}, held by the run that started this merge: no second slot`);
-  else if (o.heavy && o.lockHeld && c.merge.lockedSlot) {
-    release = takeLockedSlot(c, { capMB: c.merge.memMB ?? c.heavy.memMB, note: `merge tests (${r.phase}, holding ${MERGE_LOCK}) in ${basename(W)}: ${withPipefail(test).join(" ")}`.slice(0, 160) });
-    console.log(`   reserved slot ${release.slot} (the merge lock's holder does not wait for the shared slots)`);
-  } else if (o.heavy) {
-    const t0 = Date.now();
-    let told = false;
-    release = await takeHeavySlot(c, {
-      capMB: c.merge.memMB ?? c.heavy.memMB,
-      note: `merge tests (${r.phase}) in ${basename(W)}: ${withPipefail(test).join(" ")}`.slice(0, 160),
-      onWait: (reason) => {
-        if (told) return;
-        told = true;
-        console.log(
-          o.lockHeld
-            ? `== Waiting for a heavy slot of this machine, holding the merge lock "merge-main" (later merges of this project wait behind it): ${reason}`
-            : `== Waiting for a heavy slot of this machine (no lock held): ${reason}`,
-        );
+  o: { heavy: boolean; progress?: Progress; phase?: string; expectedMs?: number | null; cached?: CachedSteps; detail?: string; held?: HeavyRelease | null },
+): Promise<{
+  code: number; timedOut: boolean; waitedMs: number | null; ran?: number; cached?: number; runMs?: number; cpuAvg?: number | null; retried?: RetryRecord[]; known?: FailedUnit[];
+  retry?: RetryTiming | null; red?: string[]; failed?: FailedUnit[]; units?: UnitOutcome[]; mute?: CachedTestsResult["mute"]; passed?: { step: string; unit: string }[]; said?: string[]; run?: SameRun; died?: true; outOfMemory?: string | null; unended?: { step: string; unit: string }[];
+}> {
+  const p = o.progress, k = o.cached;
+  const what = k ? `the steps of tests (${k.steps.map((s) => s.name).join(", ")})` : commandText(withPipefail(test));
+  let release: HeavyRelease | null = o.held ?? null, waitedMs: number | null = null, took = !!o.held, ok = false;
+  const expectMs = (k?.preview.expectedMs ?? o.expectedMs) || null; // how long it holds the slot, for the runs that wait
+  const cpusHeld = (s: SlotCpus, sep = "") => (s.declared ? `${sep}${s.cpus} CPUs (VIXTAB_HEAVY_CPUS)` : s.used ? `${sep}${s.cpus} CPUs, what its steps used before` : "");
+  const take = async () => {
+    if (took) return;
+    took = true;
+    const inside = o.heavy ? inheritedSlot() : null;
+    if (inside) console.log(`   inside heavy slot ${inside}, held by the run that started this merge: no second slot`);
+    else if (o.heavy) {
+      const t0 = Date.now();
+      let told = false;
+      release = await takeHeavySlot(c, {
+        capMB: c.merge.memMB ?? c.heavy.memMB,
+        ...testsWork(c, k?.preview),
+        claim: k?.preview.claim, // the CPUs its steps are known to use, held over every step
+        expectMs,
+        note: `merge tests (${r.phase}) in ${basename(W)}: ${what}`.slice(0, 160),
+        onWait: (reason) => {
+          if (told) return void p?.detail(reason);
+          told = true;
+          p?.phase("wait-slot", { detail: reason });
+          console.log(`== Waiting for a heavy slot of this machine (no lock held): ${reason}`);
+        },
+      });
+      waitedMs = Date.now() - t0;
+      if (release.declared || release.used) console.log(`   heavy slot ${release.slot}: ${cpusHeld(release)}`);
+    }
+  };
+  const own = () => (release ? { slot: slotMarker(release.slot), cpus: { cpus: release.cpus, declared: release.declared, used: release.used, want: release.want } } : null);
+  try {
+    const box = (cmd: string[]) => testBox(c, cmd);
+    if (!k) {
+      await take();
+      p?.phase(o.phase ?? `tests-${r.phase}`, { expectedMs: o.expectedMs, ...(o.detail ? { detail: o.detail } : {}) });
+      const onLine = p ? (l: string) => p.line(l) : undefined;
+      let group: number | null = null;
+      const placed = (cmd: string[]) => {
+        const b = inCpuGroup(box(cmd), runCpus(c, own()?.cpus.cpus)); // several processor groups: the one with the most room now
+        group = b.group ?? null;
+        return b;
+      };
+      const clock = cpuClock(), t0 = Date.now();
+      const res = await runTestCommand(W, test, { ...r, ...own(), box: placed, onLine });
+      ok = !res.code;
+      return { ...res, waitedMs, runMs: Date.now() - t0, cpuAvg: cpuAvgSince(clock, group) };
+    }
+    if (k.preview.toRun) await take();
+    const phaseName = o.phase ?? `tests-${r.phase}`;
+    p?.phase(phaseName, { expectedMs: k.preview.toRun ? (k.preview.expectedMs ?? o.expectedMs) : null, ...(o.detail ? { detail: o.detail } : {}) });
+    const slot = async (): Promise<StepSlot> => {
+      await take(); // at once: taken before the run (a slot is needed only when a unit runs, which the preview said)
+      const s = own();
+      return { marker: s?.slot ?? null, release: () => {}, ...(s ? { cpus: s.cpus } : {}) };
+    };
+    let later = 0;
+    const res = await runCachedTests(c, W, {
+      ...(k.units ? { units: k.units } : {}), everyUnit: k.everyUnit, like: k.like, records: k.records, signal: r.signal, mainRed: r.mainRed, knownRed: r.knownRed, changed: () => changedNames(W, r.base),
+      uncovered: false, steps: k.steps, final: k.final, noCache: k.noCache, planner: k.planner, phase: r.phase, baseEnv: testEnv(W, r), toStderr: r.toStderr,
+      timeoutSec: r.timeoutSec, slot, box,
+      onLine: (l) => {
+        console.log(l);
+        p?.line(l);
+      },
+      progress: p && {
+        step: (s) => {
+          const counted = s.files && s.toRun > 0;
+          p.counts(counted ? 0 : null, counted ? s.toRun : null, counted ? "files" : null);
+          later = remainingMs(readStepHistory(c), s.i, s.n, s.name, 0, true) ?? 0;
+          if (s.toRun && s.expectedMs !== null) p.until(Date.now() + s.expectedMs + later);
+        },
+        done: (n) => p.tick(n),
+        // The step's rest from its files' times as they run, then the medians of the steps after it.
+        rest: (ms) => p.until(Date.now() + ms + later),
+        parts: (list) => p.parts(list), // a split step: one bar per part
+        retry: (s) =>
+          s.start
+            ? p.phase(retryPhase(phaseName), { total: s.files || null, unit: s.files ? "files" : null, expectedMs: s.expectedMs, detail: `${s.name}: timeouts under load` })
+            : p.phase(phaseName, { quiet: true }),
       },
     });
-    waitedMs = Date.now() - t0;
-  }
-  try {
-    const low = !(o.lockHeld && c.merge.lockedPriority === "normal");
-    const box = (cmd: string[]) => testBox(c, cmd, low);
-    return { ...(await runTestCommand(W, test, { ...r, slot: release ? slotMarker(release.slot) : r.slot, box })), waitedMs };
+    ok = !res.code;
+    const passed = res.units.filter((u) => u.ok && !u.known && !u.unproven && !u.retried).map((u) => ({ step: u.step, unit: u.unit }));
+    const red = res.units.flatMap((u) => (u.known ? [`${u.unit || u.step}, ${redSince(u.known)}`] : []));
+    return { code: res.code, timedOut: res.timedOut, waitedMs, ran: res.ran, cached: res.cached, retried: res.retried, retry: res.retry, red, known: res.units.filter((u) => u.known).map(redOfRun), failed: res.units.filter((u) => !u.ok && !u.known).map(redOfRun), units: res.units, mute: res.mute, passed, said: res.summary, run: res.run, died: res.died, outOfMemory: res.outOfMemory, unended: saidOf(res, unitsOfRun(res.run)).unended };
   } finally {
-    release?.();
+    if (!o.held) (release as HeavyRelease | null)?.(ok);
   }
 }
 
-/** gateTests for a merge: red tests or a timeout stop it, nothing pushed. The slot wait goes into t.waitSlot. */
-async function mergeTests(c: Config, W: string, test: string[], r: TestRun, why: string, t: MergeTimings, o: { heavy: boolean; lockHeld?: boolean }): Promise<void> {
-  console.log(`== Tests (${r.phase}: ${why}): ${withPipefail(test).join(" ")}`);
-  const { code, timedOut, waitedMs } = await gateTests(c, W, test, r, o);
-  if (waitedMs !== null) t.waitSlot = (t.waitSlot ?? 0) + waitedMs;
-  if (timedOut) fail(`Tests timed out after ${fmtLimit(r.timeoutSec)} (${r.phase}) — NOT pushed to ${c.branch}.`, TEST_TIMEOUT_EXIT);
-  if (code !== 0) fail(`Tests failed (exit ${code}) — NOT pushed to ${c.branch}.`, code);
-}
+/**
+ * What a gate run did. ran: something ran; counts: what the test cache saved (null: not through it); label: that for the
+ * timings line ("3/29 run", "already green"; null: nothing to say).
+ */
+export type GateResult = {
+  code: number; timedOut: boolean; waitedMs: number | null; ran: boolean; counts: CacheCounts | null; label: string | null;
+  /** The test cases run again on timeouts under load (merge.retry), and the time and files of those retries (null: none). */
+  retried: RetryRecord[]; retry: RetryTiming | null;
+  /** Test files of the project that no step's files matches (absent: none). */
+  uncovered?: string[];
+  /** Tests that failed as they do on main, which stops nobody ("test/a.test.ts, since 1234567890 (T-012 …)"). */
+  red?: string[];
+  /** The same with the names that they had in this run. */
+  known?: FailedUnit[];
+  /** What made the run red, when its steps ran through the test cache and said it. */
+  failed?: FailedUnit[];
+  /** The units that ran now and passed at once, when its steps ran through the test cache. */
+  passed?: { step: string; unit: string }[];
+  /** What ran in it, and how, when its steps ran through the test cache. */
+  run?: SameRun;
+  /** The lines in which it says what it runs, skips and runs again. */
+  said: string[];
+  /** See gateTests. */
+  outOfMemory?: string | null;
+  /** The units of the steps that it began which did not come to their end (saidOf), when its steps ran through the test cache. */
+  unended?: { step: string; unit: string }[];
+};
 
-/** A rebase conflict (exit 4): `files` are the conflicting files, for the failed event. */
-export class ConflictError extends VixError {
-  constructor(message: string, public files: string[]) {
-    super(message, 4);
+/** A look at what a gate run of a worktree would do, made before it (whether it needs a slot): the run goes by it. */
+export type Planned = { planner: Planner; preview: CachePreview } | { gate: TreeGate };
+
+/**
+ * One gate run of worktree W (a batch, ticket finish --push-branch, vixtab gate --full): under
+ * merge.select first the selection's line, and nothing for a skip; then the tests, headed "== Tests (<head>): <command>".
+ * Through the test cache when `cache` says so: the `tests` steps by the cached runner — also for a full or affected
+ * selection, since the cache already narrows to changed inputs — after one line of what it saves ("tests: unit 3/29 files to
+ * run (26 already green on identical inputs), types already green"); or the test command's whole-tree key ("tests: already
+ * green on this exact tree (T-012, 4m ago)" and no run; a green run is recorded). A docs check or an affected command runs as
+ * it is. `forced` (--full, gate --full): every unit runs, and the records are refreshed. A red run of a
+ * whole command (not the cached steps, which retry inside runCachedTests) may run again on timeouts under load (retryWhole).
+ */
+export async function gateRun(
+  c: Config,
+  W: string,
+  test: string[],
+  r: TestRun,
+  head: string,
+  o: { heavy: boolean; progress?: Progress; phase?: string; expectedMs?: number | null; cache?: MergeCache | null; forced?: boolean; detail?: string; held?: HeavyRelease | null; planned?: Planned | null; final?: Final },
+): Promise<GateResult> {
+  const s = r.selection, said: string[] = [], none = { waitedMs: null, ran: false, counts: null, label: null, retried: [], retry: null, said };
+  const say = (l: string) => (said.push(l), console.log(l));
+  if (s) say(selectionLine(s));
+  if (s?.kind === "skip") return { code: 0, timedOut: false, ...none };
+  const cache = s?.kind === "docs" ? null : (o.cache ?? null), forced = !!o.forced, title = head ? `== Tests (${head})` : "== Tests";
+  if (cache?.kind === "steps") {
+    const { planner, preview } = o.planned && "preview" in o.planned ? o.planned : plannedSteps(c, W, cache.steps, forced, o.final);
+    let uncovered: string[] = [];
+    try {
+      uncovered = uncoveredTestFiles(c, planner.tree);
+    } catch {} // a warning only
+    if (uncovered.length) say(uncoveredLine(uncovered));
+    say(`tests: ${preview.line}`);
+    console.log(`${title}: ${preview.toRun ? `the steps of tests through the test cache (${cache.steps.map((x) => x.name).join(", ")})` : "nothing to run"}`);
+    const g = await gateTests(c, W, test, r, { ...o, cached: { steps: cache.steps, noCache: forced, planner, preview, final: o.final } });
+    const counts = { ran: g.ran ?? 0, cached: g.cached ?? 0 };
+    return {
+      code: g.code, timedOut: g.timedOut, waitedMs: g.waitedMs, ran: counts.ran > 0, counts, label: `${counts.ran}/${counts.ran + counts.cached} run`, retried: g.retried ?? [],
+      retry: g.retry ?? null, red: g.red, known: g.known, failed: g.failed, passed: g.passed, run: g.run, outOfMemory: g.outOfMemory, unended: g.unended, said: [...said, ...(g.said ?? []).filter((l) => !preview.line.includes(l.replace(": ", " ")))], ...(uncovered.length ? { uncovered } : {}),
+    };
   }
+  const cmd = selectedCommand(c, test, s);
+  const gate = cache?.kind !== "tree" || cmd !== test ? null : o.planned && "gate" in o.planned ? o.planned.gate : treeGate(c, W, cache.step, forced, o.final);
+  if (gate?.green) {
+    say(`tests: already green on this exact tree (${recordOrigin(gate.green)}, ${fmtDuration(Date.now() - Date.parse(gate.green.at))} ago) — not run again`);
+    return { code: 0, timedOut: false, ...none, counts: { ran: 0, cached: 1 }, label: "already green" };
+  }
+  gate?.starts();
+  printTee(`${title}: ${commandText(withPipefail(cmd))}`);
+  const R = c.merge.retry, watch = R.timeouts && R.whole ? new OutputWatch(timeoutRegex(R)) : null;
+  const first = await gateTests(c, W, cmd, watch ? { ...r, capture: (l) => watch.push(l) } : r, o);
+  const { g, retried, retry } = first.code !== 0 && !first.timedOut && !first.outOfMemory ? await retryWhole(c, W, cmd, r, o, first, watch, gate?.expectedMs ?? null, say) : { g: first, retried: [], retry: null };
+  if (g.outOfMemory) say(`tests: did not finish: out of memory — ${(g.outOfMemory = `the test command ${g.outOfMemory}`)}`);
+  // Green only on retry: not recorded (a command must pass the first time to be cached).
+  if (gate && g.code === 0 && !g.timedOut && !retry) gate.record(first.runMs ?? 0, r.phase);
+  else if (gate && g.code && gate.red(g, r.phase, !!retry)) say(`tests: ${LOST}`);
+  gate?.ends();
+  return { ...g, ran: true, counts: gate ? { ran: 1, cached: 0 } : null, label: null, retried, retry, said };
 }
 
-/** Rebase worktree W on main as fetched; a conflict stops the merge (exit 4) with the worktree mid-rebase. Returns main's sha. */
-function rebaseOnMain(c: Config, W: string): string {
+/** `final`: see neededHere. */
+export function plannedSteps(c: Config, W: string, steps: TestStep[], forced: boolean, final?: Final): { planner: Planner; preview: CachePreview } {
+  const planner = new Planner(c, W);
+  return { planner, preview: cachePreview(planner, steps, forced, final) };
+}
+
+/** The units that such a plan has run, when nothing is forced. */
+export function dueIn(planner: Planner, steps: TestStep[], final?: Final): { step: string; unit: string }[] {
+  const needed = neededHere(planner, steps, undefined, final);
+  return steps.flatMap((s) => planner.plan(s, { needed }).units.filter((u) => !u.green).map((u) => ({ step: s.name, unit: u.unit })));
+}
+
+/** How a run of some units goes. noCache: whatever is green; counts: which green records count (absent: each), the others are as if they were not there; records: CachedTestsOptions. */
+type UnitsRun = { heavy: boolean; progress?: Progress; phase?: string; held?: HeavyRelease | null; noCache?: boolean; counts?: (r: GreenRecord) => boolean; records?: CachedSteps["records"] };
+/**
+ * One run of only these units of the steps in worktree W, with `everyUnit` each to its end, leaving out what is green already (null: all of it), and of the steps they need there
+ * (neededHere). `like` instead: that very run, all of it unless all of it is green already.
+ */
+async function gateUnits(c: Config, planner: Planner, steps: TestStep[], what: SameRun | { step: string; unit: string }[], r: TestRun, { noCache = false, counts, records, everyUnit, ...o }: UnitsRun & Pick<CachedSteps, "everyUnit">) {
+  const like = isRun(what) ? what : undefined, units = isRun(what) ? unitsOfRun(what) : what, asked = steps.filter((s) => units.some((u) => u.step === s.name));
+  const all = asked.flatMap((s) => planner.plan(s, { noCache }).units.filter((u) => units.some((x) => sameUnit(x, u)))), due = all.filter((u) => !(u.green && (counts?.(u.green) ?? true))), todo = like && due.length ? all : due;
+  if (!todo.length) return { all, todo, g: null };
+  if (counts || like) noCache = true;
+  const needed = neededHere(planner, steps, (u) => todo.some((x) => sameUnit(x, u))), of = steps.filter((s) => needed.has(s.name) || asked.includes(s));
+  const run = [...of.filter((s) => needed.has(s.name) && !todo.some((u) => u.step === s.name)).flatMap((s) => planner.plan(s).units), ...todo];
+  const preview = { ...cachePreview(planner, of, noCache), toRun: run.length, expectedMs: planner.expectedMs(run) };
+  return { all, todo, g: await gateTests(c, planner.W, [], r, { ...o, cached: { steps: of, noCache, planner, preview, units: (noCache ? todo : units).map((u) => u.unit), everyUnit, like, records } }) };
+}
+const isRun = (x: SameRun | { step: string; unit: string }[]): x is SameRun => x.length > 0 && "parts" in x[0];
+/**
+ * What a run of some units said (saidOf). reds: what of them was red, also where main is known to have it: whoever asks compares the two; the only file asked for
+ * is red too when it began and did not end, as nothing else ended it. done: the run came to its end, with an answer for all of them; else what was red in one of
+ * several files says nothing either (redrun.ts). answered: all of them have an answer, also by a run that is not done: that of the only file asked for. unended:
+ * GateResult, with the steps that they need. made: false: green records answered for all of them. there: the ones that this commit has.
+ */
+export type UnitsAnswer = { reds: FailedUnit[]; done: boolean; answered: boolean; unended: { step: string; unit: string }[]; made: boolean; there: { step: string; unit: string }[]; code: number; timedOut: boolean; outOfMemory?: string | null };
+export async function askUnits(c: Config, W: string, steps: TestStep[], what: SameRun | { step: string; unit: string }[], r: TestRun, o: UnitsRun): Promise<UnitsAnswer> {
+  const { all, todo, g } = await gateUnits(c, new Planner(c, W), steps, what, { ...r, knownRed: false }, { ...o, everyUnit: true }), there = all.map((u) => ({ step: u.step, unit: u.unit }));
+  if (!g) return { reds: [], done: true, answered: true, unended: [], made: false, there, code: 0, timedOut: false };
+  // Red with others, and which one nobody says: it is that run's.
+  /** Its command names no test, and had other files: it is red beside them. The only file of its command is red by itself. */
+  const inRun = (f: FailedUnit): FailedUnit => ((x) => (f.tests?.length === 0 && !f.below && aboutOf(x).length > 1 ? x : f))({ ...f, beside: isRun(what) ? what : g.run });
+  const { reds, silent, done } = saidOf({ ...g, units: g.units ?? [], mute: g.mute ?? [] }, todo), one = (isRun(what) ? unitsOfRun(what) : what).length === 1 && silent.every((u) => g.run?.some((x) => x.step === u.step));
+  const names = new Set(g.failed?.map((f) => f.step)), own = one ? silent.map((u): FailedUnit => ({ step: u.step, unit: u.unit, tests: [], below: redBelow(steps, u.step, names) })) : [];
+  return { reds: [...reds.map(inRun), ...own], done, answered: done || one, unended: g.unended ?? [], made: true, there, code: g.code, timedOut: g.timedOut, outOfMemory: g.outOfMemory };
+}
+/** What making these runs once more needs of the machine, as cachePreview says it of what is due, and what is there of them. */
+export function sameRunPreview(planner: Planner, steps: TestStep[], runs: SameRun[]): CachePreview & { units: { step: string; unit: string }[] } {
+  const of = steps.filter((s) => runs.some((r) => r.some((x) => x.step === s.name))), units = of.flatMap((s) => planner.plan(s, { noCache: true }).units.filter((u) => runs.some((r) => unitsOfRun(r).some((x) => sameUnit(x, u)))));
+  return { ...cachePreview(planner, of, true), toRun: units.length, expectedMs: planner.expectedMs(units), units };
+}
+const sameUnit = (a: { step: string; unit: string }, b: { step: string; unit: string }) => a.step === b.step && a.unit === b.unit;
+
+/** Which of these units are red in worktree W (askUnits), each in the run that its red belongs to (InRun); null: a run did not answer for all of its own. */
+export async function runUnits(c: Config, W: string, steps: TestStep[], units: FailedUnit[], r: TestRun, o: UnitsRun): Promise<FailedUnit[] | null> {
+  const alone = units.filter((u) => !u.beside), first = alone.length ? await askUnits(c, W, steps, alone, r, o) : null, out = first?.reds ?? [];
+  if (first && !first.answered) return null;
+  for (const { run, units: of } of byRun(units)) {
+    const a = await askUnits(c, W, steps, run, r, { ...o, noCache: true });
+    if (!a.answered) return null;
+    out.push(...a.reds.flatMap((f) => of.filter((u) => sameUnit(u, f)).map((u) => ({ ...f, beside: run, ...(u.apart ? { apart: u.apart } : {}) }))));
+  }
+  return out;
+}
+
+/**
+ * Said to a ticket whose `units` are red: which of them were red on main in a way that names no test to compare, so that it excuses nobody (sameRed), gave
+ * no result of their own there, or were hidden by a red step (below: it was red here too), each with the commit; "": none. Of 2 reds of the same unit the first is told. Files that were
+ * only red together there run alone, each with a name of its own, as soon as the verification has listed what is red: that is enough then.
+ */
+export function mainWas(branch: string, reds: RedTest[], units: { step: string; unit: string; tests: string[] | null; below?: string }[]): string {
+  /** What ran after red step `r` here, and is not listed itself. */
+  const under = (r: RedTest) => (r.unit ? [] : units.filter((u) => u.below === r.step && !reds.some((x) => x.step === u.step && x.unit === u.unit)).map((u) => u.unit || `step ${u.step}`));
+  const of = reds.filter((r) => !r.passes && !r.passed && !r.apart && (under(r).length || units.some((u) => (u.step === r.step && u.unit === r.unit && !(r.tests?.length && u.tests?.length)) || (!u.unit && u.step === r.below)))), what = new Map<string, string[]>(), told = new Set<string>();
+  for (const r of of) {
+    const name = r.unit || `step ${r.step}`, none = !r.below && r.tests?.length === 0, at = `at ${r.seen.slice(0, 10)}`;
+    if (told.has(name)) continue;
+    const said = none ? `gave no result of its own on ${branch} ${at}` : `${branch} was red in ${r.below ? `step ${r.below}` : name} ${at}`;
+    told.add(name), what.set(said, [...(what.get(said) ?? []), ...(none || r.below ? [name] : under(r))]);
+  }
+  return of.length ? `; ${[...what].map(([said, us]) => (said.startsWith("gave ") ? `${someFiles(us)} ${us.length > 1 ? said.replace("its", "their") : said}` : us.length ? `${said}, which hid ${someFiles(us)}` : said)).join("; ")}: ${of.every((r) => r.beside) ? `hand over again once ${branch} is verified (vixtab verify)` : `hand over again when ${branch} is green, or mend it in this ticket`}` : "";
+}
+
+/**
+ * Before worktree W is handed over: the tests that its own changes against `base` reach by imports or learned dependencies, so that a
+ * plain mistake is found by the session that made it and not by the batch. Throws when one is red (the tests' exit code). What only the
+ * patterns of `deps` or a step's inputs ask for is the batch's.
+ */
+export async function quickTests(c: Config, W: string, steps: TestStep[], base: string, o: { timeoutSec: number; heavy: boolean; progress?: Progress; not: string }): Promise<void> {
+  const planner = new Planner(c, W), { units, rest } = quickUnits(planner, steps, changedNames(W, base)), later = `the merge worker runs what else is due${rest ? ` (${rest} now)` : ""}`;
+  if (!units.length) return void console.log(`Quick tests: none to run for its own changes; ${later}`);
+  console.log(`== Quick tests: ${units.length} tied to its own changes by imports or learned dependencies; ${later}`);
+  const { g } = await gateUnits(c, planner, steps, units, { phase: "pre", base, timeoutSec: o.timeoutSec }, { heavy: o.heavy, progress: o.progress, phase: "tests-quick" });
+  if (g?.timedOut) throw new VixError(`Tests timed out after ${fmtLimit(o.timeoutSec)}${notEnded(g.unended)} — ${o.not}`, TEST_TIMEOUT_EXIT);
+  if (g?.code && g.outOfMemory && !g.failed?.length) throw new VixError(`${NO_MEMORY} — ${g.outOfMemory} — ${o.not}`, g.code);
+  if (g?.code) throw new VixError(`Tests failed (exit ${g.code})${g.failed?.length ? `: ${someFiles(g.failed.map((u) => u.unit || `step ${u.step}`))}${mainWas(c.branch, readVerify(c).red, g.failed)}` : ""} — ${o.not}`, g.code);
+}
+
+/** What a message says of a run that did not finish: which files, as the one that hangs or ends the runner is among them; "": not known. */
+export const notEnded = (us: { step: string; unit: string }[] = []): string => (us.length ? `; ${someFiles(us.map((u) => u.unit || `step ${u.step}`))} did not end` : "");
+/** How a message begins about tests that say nothing, as they used up their memory cap. */
+export const NO_MEMORY = "Tests did not finish: out of memory";
+/** The progress phase of a retry in phase `of`: tests-retry, or tests-locked-retry under the merge lock, which it still holds. */
+export const retryPhase = (of: string) => (of === "tests-locked" ? "tests-locked-retry" : "tests-retry");
+
+/**
+ * merge.retry for a whole command that went red (`first`; its output watched when merge.retry.whole): only on timeouts seen
+ * in its output under load (retryVerdict, which says why not otherwise), with merge.retry.whole, it runs again as the phase
+ * tests-retry, at most merge.retry.max times. Returns the last run (its slot waits added up), the retried test cases (also
+ * in flaky.jsonl) and the retries' time.
+ */
+async function retryWhole(
+  c: Config, W: string, cmd: string[], r: TestRun, o: Parameters<typeof gateTests>[4], first: Awaited<ReturnType<typeof gateTests>>, watch: OutputWatch | null,
+  expectedMs: number | null, say: (line: string) => void,
+): Promise<{ g: Awaited<ReturnType<typeof gateTests>>; retried: RetryRecord[]; retry: RetryTiming | null }> {
+  const R = c.merge.retry, load = (x: typeof first) => loadOf(x.cpuAvg ?? null, x.runMs ?? 0, expectedMs, R.minCpu);
+  let v = retryVerdict(R, { code: first.code, watch, perUnit: false, load: load(first) });
+  if (!v.retry) {
+    if (v.why) say(`tests: ${v.why}`);
+    return { g: first, retried: [], retry: null };
+  }
+  const recs: RetryRecord[] = [], t0 = Date.now();
+  let g = first, waited = 0;
+  for (let attempt = 1; ; attempt++) {
+    say(`tests: ${retryLine(v.timeouts, v.load, null, attempt, R.max)}`);
+    const w = new OutputWatch(timeoutRegex(R));
+    const again = await gateTests(c, W, cmd, { ...r, capture: (l) => w.push(l) }, { ...o, phase: retryPhase(o.phase ?? `tests-${r.phase}`), expectedMs: first.runMs ?? null });
+    waited += again.waitedMs ?? 0;
+    const red = again.code !== 0 || again.timedOut;
+    if (again.outOfMemory) {
+      g = again; // no verdict about the tests that timed out
+      break;
+    }
+    for (const f of v.timeouts) recs.push(retryRecord(f, v.load, "tests", r.phase, red ? "failed" : "passed"));
+    g = { ...again, waitedMs: first.waitedMs === null && again.waitedMs === null ? null : (first.waitedMs ?? 0) + waited };
+    if (!red) {
+      say(`tests: passed on retry — ${failureList(v.timeouts)} (not recorded green: a command must pass the first time to be cached)`);
+      break;
+    }
+    if (again.timedOut) break;
+    const next = attempt < R.max ? retryVerdict(R, { code: again.code, watch: w, perUnit: false, load: load(again) }) : null;
+    if (next?.retry) {
+      say(`tests: failed again on retry, timeouts under load again — ${failureList(next.timeouts)}`);
+      v = next;
+      continue;
+    }
+    say(`tests: failed again on retry: ${w.timeouts.length ? failureList(w.timeouts) : `exit ${again.code}`}`);
+    break;
+  }
+  recordFlaky(c.home, ticketOf(W) ?? null, recs);
+  return { g, retried: recs, retry: { ms: Date.now() - t0 - waited, files: 0, passed: g.code === 0 && !g.timedOut } };
+}
+
+/** Rebase worktree W on main as fetched; a conflict stops the merge (exit 4) with the worktree mid-rebase. */
+export function rebaseOnMain(c: Config, W: string): void {
+  const why = rebaseLoses(c, W, mainRef(c), "HEAD");
+  if (why) fail(`${why} — NOT pushed to ${c.branch}`);
   const rebase = git(W, "rebase", "-q", mainRef(c));
   if (rebase.code !== 0) {
     if (rebasing(W)) {
@@ -241,14 +734,13 @@ function rebaseOnMain(c: Config, W: string): string {
     }
     fail(`git rebase -q ${mainRef(c)} (in ${W}) failed — NOT pushed to ${c.branch}:\n${(rebase.err || rebase.out).trim()}`);
   }
-  return gitOk(W, "rev-parse", mainRef(c)).trim();
 }
 
 /**
- * Fetch main while other fetches in this repository may run (another merge's pre phase or its conflict watch, wait, doctor):
+ * Fetch main while other fetches in this repository may run (a hand-over, wait, doctor):
  * one of them may hold the lock file of the remote-tracking ref for a moment — tried again a few times.
  */
-function fetchMainShared(c: Config, W: string, after: string): void {
+export function fetchMainShared(c: Config, W: string, after: string): void {
   for (let attempt = 1; ; attempt++) {
     try {
       return fetchMainOk(c, W, after);
@@ -259,174 +751,15 @@ function fetchMainShared(c: Config, W: string, after: string): void {
   }
 }
 
-export type PushHooks = {
-  /** Runs after the rebase that is pushed (the one under the lock), never after the pre phase's. */
-  afterRebase?: () => void;
-  afterPush?: () => unknown;
-  testsToStderr?: boolean;
-  /** Test before taking the lock (default: the config's merge.pre). Without a test command there is no pre phase. */
-  pre?: boolean;
-  /** Time limit of each test run in seconds, 0 = none (default: the config's merge.testTimeout). */
-  timeoutSec?: number;
-  /** Each test run waits for a heavy slot of the machine (default: the config's merge.heavy; --no-heavy: false). */
-  heavy?: boolean;
-  /** Filled in as the merge goes (also when it fails), for the caller's timings line and events. */
-  timings?: MergeTimings;
-  /** Filled in while the merge waits in line for the lock (also when it fails), for the caller's events. */
-  queue?: QueueInfo;
-};
-
-/**
- * Rebase worktree W's branch on main, test, push to main. With a test command, in 2 phases:
- *  - pre, without the lock: fetch, rebase, tests. Red ⇒ stop, the lock is never taken. Merges of several tickets test at once.
- *  - in line for "merge-main" (mergequeue.ts: shortest expected locked run first, with aging; leaves the line on a conflict
- *    with a main that moved meanwhile — exit 4, the lock never taken).
- *  - locked, under "merge-main": fetch again. Main still the commit the tests ran on and HEAD still the tested commit ⇒ push
- *    at once. Otherwise rebase on the new main and test again, under the lock (red ⇒ not pushed).
- * So the commit pushed has always passed the test command on top of the exact main it is pushed onto. Without a test command,
- * or with pre = false: the locked phase alone (fetch, rebase, afterRebase, tests, push), as before.
- */
-export async function pushFromWorktree(c: Config, W: string, test: string[] = [], hooks: PushHooks = {}): Promise<void> {
-  const t = hooks.timings ?? newTimings(), info = hooks.queue ?? newQueueInfo();
-  const timeoutSec = hooks.timeoutSec ?? c.merge.testTimeoutSec, toStderr = hooks.testsToStderr;
-  const heavy = hooks.heavy ?? c.merge.heavy;
-  const notPushed = `NOT pushed to ${c.branch}: nothing was merged. Run the command again when ${c.remote} can be reached.`;
-  let tested: { base: string; head: string } | null = null;
-  // A phase's time without its wait for a heavy slot (that is t.waitSlot).
-  const phaseMs = (t0: number, slotBefore: number) => Date.now() - t0 - ((t.waitSlot ?? 0) - slotBefore);
+/** Rebase worktree W on main and push it, untested, under the merge lock: a legacy board's ticket done, whose status cells `edit` commits after the rebase. */
+export async function pushStatus(c: Config, W: string, edit: () => void): Promise<void> {
+  const release = await locksOf(c).take(MERGE_LOCK, Infinity, `status of ${basename(W)}`, { queue: true });
   try {
-    if (test.length && (hooks.pre ?? c.merge.pre)) {
-      const t0 = Date.now(), w0 = t.waitSlot ?? 0;
-      try {
-        fetchMainShared(c, W, notPushed);
-        const base = rebaseOnMain(c, W);
-        await mergeTests(c, W, test, { phase: "pre", base, timeoutSec, toStderr }, `before the merge lock, on ${base.slice(0, 10)}`, t, { heavy });
-        tested = { base, head: gitOk(W, "rev-parse", "HEAD").trim() };
-      } finally {
-        t.pre = phaseMs(t0, w0);
-      }
-    }
-    // The locked run this merge expects: what its pre run declared, else as long as the pre phase took; without a pre phase
-    // the recent median; without tests, a few seconds.
-    const expectMs = !test.length ? SHORT_HOLD_MS : tested ? (declaredEstimateMs(W) ?? t.pre!) : expectedLockedMs(c);
-    const t1 = Date.now();
-    let release: () => void;
-    try {
-      release = await takeMergeLock(c, W, {
-        note: `merge ${native(W)}`,
-        expectMs,
-        base: tested?.base ?? (git(W, "rev-parse", "-q", "--verify", `${mainRef(c)}^{commit}`).out.trim() || null),
-        tested: tested?.base ?? null,
-        info,
-        rebase: () => rebaseOnMain(c, W),
-      });
-    } finally {
-      t.waitLock = Date.now() - t1; // also when it left the line on a conflict
-    }
-    const held = Date.now(), L = locksOf(c);
-    let testsRan = false;
-    try {
-      L.setStatus(MERGE_LOCK, "fetching main");
-      fetchMainShared(c, W, notPushed);
-      const main = gitOk(W, "rev-parse", mainRef(c)).trim(), head = gitOk(W, "rev-parse", "HEAD").trim();
-      if (tested && main === tested.base && head === tested.head) {
-        t.lockedSkipped = true;
-        console.log(`${c.branch} is still ${main.slice(0, 10)}, the commit the tests ran on — pushing without a second run.`);
-        hooks.afterRebase?.();
-      } else {
-        const t2 = Date.now(), w2 = t.waitSlot ?? 0;
-        try {
-          L.setStatus(MERGE_LOCK, `rebasing on ${c.branch}`);
-          const base = rebaseOnMain(c, W);
-          hooks.afterRebase?.();
-          if (test.length) {
-            const why = tested
-              ? `${tested.base === base ? "the branch" : c.branch} moved since the pre run, on ${base.slice(0, 10)}`
-              : `under the merge lock, on ${base.slice(0, 10)}`;
-            L.setStatus(MERGE_LOCK, `tests under the lock (${why})`);
-            testsRan = true;
-            await mergeTests(c, W, test, { phase: "locked", base, tested: tested?.head, timeoutSec, toStderr }, why, t, { heavy, lockHeld: true });
-          }
-        } finally {
-          if (test.length) t.locked = phaseMs(t2, w2);
-        }
-      }
-      L.setStatus(MERGE_LOCK, "pushing");
-      const t3 = Date.now();
-      gitRemoteOk(W, ["push", "-q", c.remote, `HEAD:${c.branch}`], `NOT pushed to ${c.branch} (or not confirmed): run the command again.`);
-      t.push = Date.now() - t3;
-      console.log(`Pushed to ${c.branch}: ${gitOk(W, "log", "-1", "--format=%h %s").trim().slice(0, 90)}`);
-      t.total = Date.now() - t.start;
-      await hooks.afterPush?.();
-    } finally {
-      recordLockedRun(c, { at: new Date(held).toISOString(), holdMs: Date.now() - held, lockedMs: testsRan ? t.locked : null, pushOnly: t.lockedSkipped });
-      release();
-    }
-  } finally {
-    t.total ??= Date.now() - t.start;
-  }
-}
-
-/** Reads files on main at `base` and returns the new contents of the files it changes (path → text, null deletes), or null. */
-export type MainEdit = (read: (path: string) => string | null, base: string) => Record<string, string | null> | null;
-
-/**
- * Commit file edits directly on top of main (remote) and push, under the "merge-main" lock (in line with the merges). `edit` receives a reader for
- * files on main (and main's commit) and returns the new contents of the files it changes (path → text, or null to delete it),
- * or null to do nothing. It runs again when the push is rejected (someone pushed without the lock).
- */
-export async function commitOnMain(c: Config, message: string, edit: MainEdit): Promise<string | null> {
-  const release = await locksOf(c).take(MERGE_LOCK, Infinity, message.slice(0, 80), { queue: true, expect: BOARD_EDIT });
-  try {
-    return commitOnMainHeld(c, message, edit);
+    fetchMainShared(c, W, `NOT pushed to ${c.branch}.`);
+    rebaseOnMain(c, W);
+    edit();
+    gitRemoteOk(W, ["push", "-q", c.remote, `HEAD:${c.branch}`], `NOT pushed to ${c.branch} (or not confirmed): run the command again.`);
   } finally {
     release();
-  }
-}
-
-/** commitOnMain for a caller that already holds the "merge-main" lock. */
-export function commitOnMainHeld(c: Config, message: string, edit: MainEdit): string | null {
-  const tmp = mkdtempSync(join(tmpdir(), "vixtab-index-"));
-  try {
-    for (let attempt = 1; ; attempt++) {
-      fetchMainOk(c, c.repo, `NOT committed on ${c.branch}: ${message}`);
-      const base = gitOk(c.repo, "rev-parse", mainRef(c)).trim();
-      const read = (p: string) => {
-        const r = git(c.repo, "show", `${base}:${p}`);
-        return r.code === 0 ? r.out : null;
-      };
-      const files = edit(read, base);
-      if (!files || !Object.keys(files).length) return null;
-      const env = { ...process.env, GIT_INDEX_FILE: join(tmp, `index-${attempt}`) };
-      const g = (...a: string[]) => {
-        const r = run(["git", ...a], c.repo, env);
-        if (r.code !== 0) throw new VixError(`git ${a.join(" ")} failed:\n${(r.err || r.out).trim()}`);
-        return r.out.trim();
-      };
-      g("read-tree", base);
-      for (const [path, text] of Object.entries(files)) {
-        if (text === null) {
-          g("update-index", "--force-remove", "--", path);
-          continue;
-        }
-        const blob = Bun.spawnSync(["git", "hash-object", "-w", "--stdin", "--path", path], { cwd: c.repo, stdin: Buffer.from(text) });
-        if (blob.exitCode !== 0) fail(`git hash-object failed for ${path}`);
-        g("update-index", "--add", "--cacheinfo", `100644,${blob.stdout.toString().trim()},${path}`);
-      }
-      const tree = g("write-tree");
-      if (tree === g("rev-parse", `${base}^{tree}`)) return null;
-      const commit = g("commit-tree", tree, "-p", base, "-m", message);
-      const args = ["push", "-q", c.remote, `${commit}:refs/heads/${c.branch}`];
-      const push = gitRemote(c.repo, ...args);
-      if (push.code === 0) {
-        git(c.repo, "fetch", "-q", c.remote, c.branch);
-        return commit;
-      }
-      if (unreachable(push)) throw remoteFailure(c.repo, args, push, `NOT committed on ${c.branch}: ${message}`);
-      if (attempt >= 3) fail(`push to ${c.branch} rejected 3 times:\n${push.err.trim()}`);
-      // Someone pushed without the lock (a human, CI): rebuild on the new main.
-    }
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
   }
 }

@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { LIMIT } from "./wait.ts";
 
 test("playground demo board passes", async () => {
   // Isolated Claude config and VixTab prefs: the demo must not touch the real ~/.claude or ~/.vixtab/config.json.
@@ -13,4 +14,4 @@ test("playground demo board passes", async () => {
   if (code !== 0) console.log(out.slice(-4000));
   expect(out).toContain("DEMO PASSED");
   expect(code).toBe(0);
-}, 600_000);
+}, LIMIT);

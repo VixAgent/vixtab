@@ -16,7 +16,7 @@ and names that user; log in as that user, and point `CLAUDE_CONFIG_DIR` at its C
 | 3 (other) | the Claude CLI did not start or did not save the session title | the message ends with the CLI screen; check that the Claude Code extension is installed and signed in |
 | 4 + `reload needed` | Claude Code's own tab state is broken ("Webview is disposed") | reload the VS Code window (*Developer: Reload Window*); this restarts every Claude session of that window, so the user chooses when |
 | 4 (other) | the tab did not start its Claude process, or the extension did not answer | retry once; `vixtab tab windows` lists the windows that run the extension |
-| 5 | a Claude tab with this label (`<prefix>-<name>`) is already open, or another command is opening it right now | a `session=… existing=yes` line on stdout = this project's tab with that label (an earlier open was interrupted): use it; otherwise close that tab or pick another name; "in another project" = two projects got the same prefix: give one of them its own `sessionPrefix` in `vixtab.config.json` |
+| 5 | a Claude tab with this label (`<prefix>-<name>`) is already open, or another command is opening it right now | a `session=… existing=yes` line on stdout = this project's tab with that label (an earlier open was interrupted): use it; "no Claude process runs for it" = the tab came back after a restart: `vixtab session restore <name>` (below); otherwise close that tab or pick another name; "in another project" = two projects got the same prefix: give one of them its own `sessionPrefix` in `vixtab.config.json` |
 | 6 | resource gate closed (RAM in use above `sessions.maxRam`, 92 % by default; swap, commit, CPU, or `sessions.max`), every window full, or the line for the `session-open` lock did not move within `--wait` | keep the ticket queued, or pass `--wait-gate` to wait for the gate; `vixtab session count` shows what is missing, `vixtab session queue` who is in line |
 | 6 + `usage:` | the Claude account's 5-hour session or week is at the usage limit (`vixtab usage limit`, default 96 %) | pause: `vixtab usage wait` sleeps until it resets; or raise the limit |
 
@@ -44,6 +44,25 @@ Tab counts come from `~/.cache/vixtab/window-tabs/<pid>.json`, which each window
 extension (reload it when convenient): its Claude tab CLIs are counted, which can lag by up to a minute after a tab closes.
 "not answering" = the window's file stopped beating (a hung extension host) or the last command sent to it timed out: no new
 tab goes there. A registration in `~/.cache/vixtab/windows` whose pid now belongs to a younger process is ignored.
+
+## After a restart the sessions do not answer
+
+VS Code shows its tabs again, but starts the Claude process of a tab only when the tab is looked at. `vixtab session restore` brings the
+sessions of all tickets in work back, `vixtab session restore <name>…` those you name. Then start `vixtab wait` again with the new pids.
+
+| Exit | Meaning | What to do |
+|---|---|---|
+| 1 | no conversation has this label on this machine, or Claude Code would not resume it (no message in it), or the last session ran headless | what the message says: `session open` and a claim with `--takeover`, or `session resume` |
+| 5 | VixTab is not sure which conversation or tab is meant; nothing was opened | two conversations used side by side: `--session <uuid>` with the one the ticket went on in; several tabs with the label: close those you do not need; a session on an older conversation: close it, then run the command again |
+| 2, 3, 4, 6, 7 | as for `session open` | when the tab was closed and did not open again, run the command once more: the conversation is still there |
+
+## A tab shows an empty conversation ("Claude Code") instead of its label
+
+Claude Code resumes a session only when its transcript holds a message line; otherwise it opens an empty conversation in the tab (its
+log, the output channel *Claude VSCode*, says `Resume precheck for session …: unresumable`). VixTab opens a tab only on a session that has
+one: it makes the session a 2nd time when the 1st has none, then ends with exit 3. When Claude Code opens an empty conversation all the
+same, `session open` closes that tab and ends with exit 4; a tab that may be yours is not closed, the message names it. Try again when the
+machine is less busy; if it happens every time, update VixTab.
 
 ## "this board is on origin/main, published with your code"
 
@@ -108,6 +127,9 @@ repository folder is trusted in VS Code (a workspace in an untrusted folder open
 Test commands from `vixtab.config.json` (`"test"`) run in Git Bash. `C:\Windows\System32\bash.exe` is the WSL launcher and would
 run them inside Linux, so VixTab looks for `bash.exe` next to `git.exe` instead. Without Git Bash it falls back to `cmd.exe`.
 
+bash gets the command as it stands in the config, on Windows as on Linux. In the JSON file itself a backslash is written `\\`, so
+`"grep 'a\\.b' x"` is the command `grep 'a\.b' x`. Before 1.1.0, 2 backslashes in a row in the command arrived as 1 on Windows.
+
 ## Heavy runs are not memory-capped on Linux
 
 The cap uses `systemd-run --user --scope`. WSL and containers often have no systemd user session; `vixtab doctor` then reports
@@ -116,4 +138,7 @@ The cap uses `systemd-run --user --scope`. WSL and containers often have no syst
 ## Logs
 
 - Extension: *Output ▸ VixTab*, and `~/.cache/vixtab/logs/ext-<pid>.log` (every tab action with its duration).
-- RAM watch: `<repo>.vixtab/logs/ram.log`.
+- RAM watch: `<repo>.vixtab/logs/ram.log` (free RAM, swap and, on Windows, commit).
+- Memory of the heavy runs: `~/.vixtab/locks/heavy.timeline.jsonl` has a line per run with what was expected (`needMB`) and what it
+  took (`peakMB`), how many of its test files ran (`files`, `of`), and whether it was green (`ok`); `memory.jsonl` next to it is
+  what all other programs held, from which the reserve is read.

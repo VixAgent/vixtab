@@ -10,7 +10,7 @@
 //   stop              written by orchestrator stop: the run stops cleanly
 import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { has, parseArgs, str } from "../core/args.ts";
+import { type Options, has, parseArgs, specOf, str } from "../core/args.ts";
 import { isDoneStatus, isModelName, modelArg, modelOrDefault } from "../core/board.ts";
 import { boardWhere, readBoard, syncBoard } from "../core/boardstore.ts";
 import { cleanEnv, findClaudeBinary, transcriptPath } from "../core/claude.ts";
@@ -19,10 +19,13 @@ import { EVENT_TYPES, EventTail, type EventType, lastEventSeq } from "../core/ev
 import { initSessionId, usageStop } from "../core/headless-runs.ts";
 import { Locks } from "../core/locks.ts";
 import { alive } from "../core/proc.ts";
+import { overCap } from "../core/resources.ts";
+import { spawnOwn } from "../core/program.ts";
+import { endOf } from "../core/run.ts";
 import { SKILLS } from "../core/skills.ts";
-import { clock } from "../core/tabs.ts";
+import { clock } from "../core/format.ts";
 import { type WaitOptions, usageLimit, waitBelowLimit } from "../core/usage.ts";
-import { IS_WIN, fail, fileKey, native, sleep, writeAtomic } from "../core/util.ts";
+import { IS_WIN, fail, fileKey, native, sleep, tidy, writeAtomic } from "../core/util.ts";
 import { platform } from "../platform/index.ts";
 import { humanLine } from "./events.ts";
 import { gate, joinOptional } from "./session.ts";
@@ -30,9 +33,9 @@ import { type WaitTarget, waitPass } from "./wait.ts";
 
 export const HELP = `vixtab orchestrator — one long-lived orchestrator session without VS Code
 
-  orchestrator run --headless [--name N] [--model M] [--prompt TEXT] [--prompt-file F] [--wait[=<id>,…]] [--every S]
-                   [--no-rebase] [--events[=<types>]] [--since <seq>] [--no-stdin] [--handover-at <tokens>]
-                   [--permission-mode M] [--no-gate] [--wait-gate S] [--new]
+  orchestrator run --headless [--name N] [--model M] [--prompt TEXT] [--prompt-file F]
+                   [--wait[=<id>,…] [--every S] [--no-rebase]] [--events[=<types>] [--since <seq>]] [--no-stdin]
+                   [--handover-at <tokens>] [--permission-mode M] [--no-gate] [--wait-gate S] [--new]
         The first turn runs claude -p with the orchestrator prompt: the vixtab-orchestrate skill (with its "Headless
         orchestrator" section) and --prompt as the goal, or the text of --prompt-file (then --prompt is added at its end).
         Each event after that is one turn, claude -p --resume <session id>, with the event as the prompt
@@ -43,7 +46,7 @@ export const HELP = `vixtab orchestrator — one long-lived orchestrator session
           --wait           vixtab wait's events (done, ready, ask, rebase, exit) of every ticket of the board that is not
                            done, checked every --every S seconds (default 30; --no-rebase: no fetch, no rebase events);
                            --wait=T-001,T-002: those tickets only
-          --events         new lines of vixtab events of these types: ask, done, failed, exit, released (default),
+          --events         new lines of vixtab events of these types: ask, done, failed, exit, released, main-red (default),
                            --events=<type>,… or --events=all; from the end of the log (--since <seq>: after that seq)
         Each turn prints one JSON line on stdout:
           {"seq":3,"event":"split job 42","answer":"<the final text>","kind":"event","source":"stdin",
@@ -69,7 +72,7 @@ export const HELP = `vixtab orchestrator — one long-lived orchestrator session
 --name: default "orchestrator"; the label of its sessions is <prefix>-<name> (VE-orchestrator).`;
 
 /** The types of vixtab events that are turns by default (--events). */
-export const DEFAULT_EVENT_TYPES: EventType[] = ["ask", "done", "failed", "exit", "released"];
+export const DEFAULT_EVENT_TYPES: EventType[] = ["ask", "done", "failed", "exit", "released", "main-red"];
 export const DEFAULT_HANDOVER_TOKENS = 120_000;
 const KEEP_TURNS = 50;
 const POLL_MS = 250;
@@ -242,12 +245,12 @@ export type OrchDeps = {
 export const realOrchDeps: OrchDeps = { gate, waitUsage: waitBelowLimit };
 
 /** Run claude with the prompt on stdin, its output in files; stop it (its group / job object) when `stopped()` says so. */
-async function runClaude(c: Config, argv: string[], prompt: string, files: { stream: string; stderr: string }, name: string, stopped: () => boolean): Promise<{ code: number; stopped: boolean }> {
+async function runClaude(c: Config, argv: string[], prompt: string, files: { stream: string; stderr: string }, name: string, stopped: () => boolean): Promise<{ code: number; stopped: boolean; memory?: string | null; said?: string | null }> {
   const memMB = c.headless?.memMB ?? null;
   const capped = memMB && !IS_WIN ? platform.cappedArgv(argv, memMB, c.heavy?.cap) : null;
   let p: Bun.Subprocess<"pipe", "ignore", "ignore">;
   try {
-    p = Bun.spawn(capped ?? argv, {
+    p = spawnOwn(capped?.argv ?? argv, {
       cwd: native(c.repo),
       // Not the caller's Claude session variables (cleanEnv). Not VIXTAB_HEADLESS either: that marks a ticket session.
       env: { ...cleanEnv(), VIXTAB_ORCHESTRATOR: name },
@@ -261,6 +264,7 @@ async function runClaude(c: Config, argv: string[], prompt: string, files: { str
     writeFileSync(files.stderr, `cannot start ${argv[0]}: ${(e as Error).message}\n`);
     return { code: 127, stopped: false };
   }
+  const end = endOf(p, argv);
   const job = `Local\\vixtab-orchestrator-${process.pid}-${p.pid}`;
   platform.contain(p.pid, job, memMB);
   void (async () => {
@@ -288,7 +292,8 @@ async function runClaude(c: Config, argv: string[], prompt: string, files: { str
     await Promise.race([p.exited, sleep(POLL_MS)]);
   }
   platform.stopGroup(p.pid, job, true); // whatever the turn left behind
-  return { code: p.exitCode ?? 128, stopped: stopAt > 0 };
+  const { code: own, said } = await end, code = p.exitCode === null ? 128 : own;
+  return { code, said, stopped: stopAt > 0, memory: code && !stopAt && memMB ? await overCap(capped?.cap ?? job, memMB, "headless.mem in vixtab.config.json") : null };
 }
 
 /** A channel of lines from stdin (or a test). */
@@ -444,7 +449,7 @@ export async function runOrchestrator(c: Config, o: RunOptions, input: AsyncIter
   const prune = () => {
     const seqs = [...new Set(readdirSync(turnsDir).map((f) => Number(f.split(".")[0])).filter((n) => n > 0))].sort((a, b) => a - b);
     for (const s of seqs.slice(0, Math.max(0, seqs.length - KEEP_TURNS)))
-      for (const f of readdirSync(turnsDir).filter((x) => x.startsWith(`${s}.`))) rmSync(join(turnsDir, f), { force: true });
+      for (const f of readdirSync(turnsDir).filter((x) => x.startsWith(`${s}.`))) tidy(join(turnsDir, f));
   };
   const argvOf = (resume: boolean, sid: string) => [
     bin, "-p", ...(resume ? ["--resume", sid] : ["--session-id", sid]), "--output-format", "stream-json", "--verbose", "-n", label,
@@ -467,6 +472,7 @@ export async function runOrchestrator(c: Config, o: RunOptions, input: AsyncIter
       const files = { stream: join(turnsDir, `${seq}${part > 1 ? `.${part}` : ""}.stream.jsonl`), stderr: join(turnsDir, `${seq}${part > 1 ? `.${part}` : ""}.stderr.log`) };
       part++;
       const r = await runClaude(c, argvOf(asResume, sid), p, files, o.name, isStopping);
+      if (r.said) o.say(`turn ${seq}: ${r.said}`);
       const e = ends(files.stream, 262_144, 1_048_576);
       return { ...r, head: e.head, tail: e.tail, stderr: ends(files.stderr, 0, 8192).tail };
     };
@@ -475,7 +481,7 @@ export async function runOrchestrator(c: Config, o: RunOptions, input: AsyncIter
     const got = initSessionId(r.head);
     if (!got) {
       // claude did not start (or resume) the session: nothing to answer with. The event stays queued for the next run.
-      throw new NoSession(`turn ${seq}: claude did not start a session (exit ${r.code})${r.stderr.trim() ? `:\n${r.stderr.trim().slice(-1500)}` : ""}`);
+      throw new NoSession(`turn ${seq}: claude did not start a session (${r.memory ? `out of memory: it ${r.memory}` : `exit ${r.code}`})${r.stderr.trim() ? `:\n${r.stderr.trim().slice(-1500)}` : ""}`);
     }
     sid = got;
     if (!resume) {
@@ -496,7 +502,7 @@ export async function runOrchestrator(c: Config, o: RunOptions, input: AsyncIter
     const a = turnAnswer(stream);
     text = a?.text ?? "";
     const again = u ? usageStop(r.tail, r.stderr) : null;
-    const error = again ? `stopped at the usage limit again: ${again.text}` : !a ? `no answer (exit ${r.code})${r.stderr.trim() ? `: ${r.stderr.trim().slice(-300)}` : ""}` : a.isError || r.code !== 0 ? `the turn failed (exit ${r.code})` : undefined;
+    const error = again ? `stopped at the usage limit again: ${again.text}` : r.memory && !a ? `the turn did not finish: out of memory — claude ${r.memory}` : !a ? `no answer (exit ${r.code})${r.stderr.trim() ? `: ${r.stderr.trim().slice(-300)}` : ""}` : a.isError || r.code !== 0 ? `the turn failed (exit ${r.code}${r.memory ? `; during it claude ${r.memory}` : ""})` : undefined;
     const context = contextTokens(ends(transcriptPath(c.repo, sid), 0, 2_097_152).tail) ?? contextTokens(stream);
     const line: TurnLine = { seq, event: item?.event ?? null, answer: text, kind, ...(item ? { source: item.source } : {}), session_id: sid, context_tokens: context, ...(error ? { error } : {}), ...extra };
     st.seq = seq;
@@ -588,9 +594,15 @@ export function orchestratorStatus(c: Config, name: string) {
   return { name, dir: native(dir), running, pid: running ? w!.pid : null, state: st };
 }
 
+export const OPTIONS: Options = {
+  run: "--headless --name <n> --model <m> --prompt <text> --prompt-file <file> --wait[=<id>,…] [--every <s> --no-rebase] --events[=<types>] [--since <seq>] --no-stdin --handover-at <tokens> --permission-mode <m> --no-gate --wait-gate <s> --new",
+  stop: "--name <n>",
+  status: "--name <n> --json",
+};
+
 export async function orchestrator(argv: string[]): Promise<void> {
   const [action, ...rest] = argv;
-  const a = parseArgs(joinOptional(rest), ["name", "model", "prompt", "prompt-file", "every", "since", "handover-at", "permission-mode", "wait-gate"]);
+  const a = parseArgs(joinOptional(rest), specOf(argv, OPTIONS));
   const name = str(a, "name") ?? "orchestrator";
   if (!/^[\p{L}\p{N}._#-]+$/u.test(name)) fail(`--name: letters, digits or . _ # -, not "${name}"`, 2);
   switch (action) {
@@ -606,18 +618,16 @@ export async function orchestrator(argv: string[]): Promise<void> {
       for (const t of events ?? []) if (!(EVENT_TYPES as readonly string[]).includes(t)) fail(`--events: not an event type: ${t} (${EVENT_TYPES.join(", ")}, all)`, 2);
       const since = str(a, "since");
       if (since !== undefined && !/^\d+$/.test(since)) fail(`--since: the seq of the last event read (a whole number), not "${since}"`, 2);
-      if (since !== undefined && !events) fail("--since goes with --events", 2);
       const every = Number(str(a, "every") ?? 30);
       if (!(every > 0)) fail("--every: a number of seconds > 0", 2);
       const pf = str(a, "prompt-file");
-      if (has(a, "prompt-file") && (!pf || !existsSync(pf))) fail(`--prompt-file: no such file: ${pf ?? ""}`, 2);
+      if (pf !== undefined && !existsSync(pf)) fail(`--prompt-file: no such file: ${pf}`, 2);
       const wg = str(a, "wait-gate");
       if (wg !== undefined && !/^\d+(\.\d+)?$/.test(wg)) fail(`--wait-gate: a number of seconds, not "${wg}"`, 2);
-      const pm = has(a, "permission-mode") ? (str(a, "permission-mode") ?? fail("--permission-mode: a mode (default, acceptEdits, plan, bypassPermissions…)", 2)) : undefined;
       process.exitCode = await runOrchestrator(c, {
         name, model: modelArg(a), prompt: str(a, "prompt"), promptFile: pf, stdin: !has(a, "no-stdin"), wait, everyMs: Math.max(5, every) * 1000,
         rebase: !has(a, "no-rebase"), events, since: since === undefined ? undefined : Number(since),
-        handoverAt: has(a, "handover-at") ? parseTokens(str(a, "handover-at") ?? "") : DEFAULT_HANDOVER_TOKENS, permissionMode: pm,
+        handoverAt: parseTokens(str(a, "handover-at") ?? String(DEFAULT_HANDOVER_TOKENS)), permissionMode: str(a, "permission-mode"),
         gate: !has(a, "no-gate"), gateWaitMs: wg === undefined ? 900_000 : Number(wg) * 1000, fresh: has(a, "new"), signals: true,
         out: (l) => console.log(l), say: (l) => console.error(l),
       }, has(a, "no-stdin") ? null : (Bun.stdin.stream() as unknown as AsyncIterable<Uint8Array>));

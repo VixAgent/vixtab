@@ -5,6 +5,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, posix, resolve } from "node:path";
 import type { Config } from "./config.ts";
 import type { Check } from "./headless.ts";
+import { which } from "./program.ts";
 import { run } from "./run.ts";
 import { HOME, IS_WIN, native, norm } from "./util.ts";
 
@@ -144,11 +145,28 @@ export function bunCacheDir(repo: string, cenv: Record<string, string>, o: Cache
   return { dir: norm(join(env.BUN_INSTALL ? expand(env.BUN_INSTALL, repo, home) : join(home, ".bun"), "install", "cache")), source: "default" };
 }
 
-/** pnpm's store for this project (`pnpm store path`), or null when pnpm is not on PATH or does not answer. */
-export function pnpmStorePath(cwd: string): string | null {
-  const bin = Bun.which("pnpm");
-  if (!bin) return null;
-  const r = run([bin, "store", "path"], cwd);
+/** The store that the project's own files name (store-dir in .npmrc, storeDir in pnpm-workspace.yaml), or null. A value with a variable in it is pnpm's to read. */
+export function pnpmProjectStore(repo: string, read: (f: string) => string | null = readText, home = HOME): string | null {
+  for (const [file, line] of [["pnpm-workspace.yaml", /^storeDir:[ \t]+(.+)$/m], [".npmrc", /^[ \t]*store-dir[ \t]*=[ \t]*(.+)$/m]] as const) {
+    const v = line.exec(read(join(repo, file)) ?? "")?.[1].replace(/[ \t]#.*$/, "").trim().replace(/^(["'])(.*)\1$/, "$2");
+    if (v && !v.includes("${")) return expand(v, repo, home);
+  }
+  return null;
+}
+/**
+ * pnpm's store for a project that names none (`pnpm store path`), or null when pnpm is not on PATH or does not answer. It is asked in the nearest folder
+ * around the project that is in no repository, never in the project: a launcher that picks a pnpm by the folder it is started in (the one that comes with
+ * Node) would fetch and run the one that the repository names. The store depends on the volume, so a folder on another one is not asked.
+ */
+export function pnpmStorePath(repo: string, volume: (p: string) => Volume = volumeOf): string | null {
+  const bin = which("pnpm");
+  let at = repo; // stays there when even the root of the drive is in one
+  for (let d = repo, up = dirname(d); ; d = up, up = dirname(d)) {
+    if (existsSync(join(d, ".git"))) at = up === d ? repo : up;
+    if (up === d) break;
+  }
+  if (!bin || at === repo || volume(at).key !== volume(repo).key) return null;
+  const r = run([bin, "store", "path"], at);
   const line = r.out.trim().split(/\r?\n/).pop() ?? "";
   return r.code === 0 && line ? norm(line) : null;
 }
@@ -209,8 +227,8 @@ export function packageCacheChecks(c: Pick<Config, "repo" | "home" | "env">, o: 
     }
   }
   if (pms.includes("pnpm")) {
-    const store = (o.pnpmStore ?? pnpmStorePath)(c.repo);
-    if (!store) out.push({ status: "OK", name: "pkg cache", detail: "pnpm's store: unknown (pnpm is not on PATH here)" });
+    const store = pnpmProjectStore(c.repo, o.read, o.home) ?? (o.pnpmStore ?? pnpmStorePath)(c.repo);
+    if (!store) out.push({ status: "OK", name: "pkg cache", detail: "pnpm's store: unknown (pnpm is not on PATH here, or names none outside the project)" });
     else {
       const v = vol(store);
       if (v.key === homeVol.key) out.push({ status: "OK", name: "pkg cache", detail: `pnpm's store ${native(store)} is on the worktrees' volume (${homeVol.label}): packages are hardlinked` });

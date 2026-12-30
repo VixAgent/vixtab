@@ -1,17 +1,21 @@
 // vixtab worktree list | prune — the ticket worktrees in <home> (wt-<id>): what each one holds and its size, and removing the
-// leftovers (finished tickets, merged branches nobody holds, folders git no longer knows) and their build folders.
+// leftovers (finished tickets, merged branches nobody holds, folders git no longer knows) and their build folders. The merge
+// gate worktree (<home>/wt-merge) is listed too and never removed, nor its build folders.
 import { existsSync, lstatSync, readdirSync } from "node:fs";
-import { has, parseArgs } from "../core/args.ts";
+import { type Options, has, parseArgs, specOf } from "../core/args.ts";
 import { readBoard } from "../core/boardstore.ts";
+import { isDone, readClaim, unmergedCommits } from "../core/claims.ts";
 import { type Config, branchOf, claimDir, compareIds, isId, loadConfig, mainRef } from "../core/config.ts";
 import type { Check } from "../core/headless.ts";
-import { fetchMain } from "../core/mainline.ts";
+import { GATE_WORKTREE, OLD_GATE_WORKTREE, gateWorktreeOf, readGateState } from "../core/gatewt.ts";
+import { VERIFY_WORKTREE } from "../core/verifystate.ts";
+import { MERGE_LOCK, fetchMain, locksOf } from "../core/maingit.ts";
 import { processesInside } from "../core/proc.ts";
 import { type Cleared, clearTree, deleteTree, stayedWarning } from "../core/rmtree.ts";
-import { git } from "../core/run.ts";
-import { fail, fmtBytes, longPath, native, pathKey } from "../core/util.ts";
-import { platform } from "../platform/index.ts";
-import { LEFTOVER_FIX, type Leftover, isDone, readClaim, removeWorktree, unmergedCommits } from "./ticket.ts";
+import { git, refAt } from "../core/run.ts";
+import { fmtDuration } from "../core/format.ts";
+import { LEFTOVER_FIX, type Leftover, removeWorktree } from "../core/ticketwt.ts";
+import { fail, fmtBytes, native, realKey } from "../core/util.ts";
 
 export const HELP = `vixtab worktree — the ticket worktrees in <home> (wt-<id>): their sizes, and removing the leftovers
 
@@ -31,6 +35,9 @@ export const HELP = `vixtab worktree — the ticket worktrees in <home> (wt-<id>
                                --build: also delete the build folders of the worktrees that stay (not ⏳ DOING or ❓ ASK;
                                only folders git ignores entirely; skipped while a process runs inside).
                                --dry-run: print what would go and the space it frees, delete nothing
+The gate worktree (wt-merge, where the merge worker tests what was handed over) is listed with its size and never removed by
+prune, nor its build folders (they are what keeps it warm); wt-gate, that of VixTab 1.0, is a leftover while no merge runs. The same goes for the worktree of the verification of main
+(wt-verify, vixtab verify): with "verify": false, remove it with git worktree remove --force <home>/wt-verify.
 `;
 
 export const BUILD_FOLDERS = ["node_modules", "target", ".next", "dist", "build", ".turbo", "coverage"];
@@ -72,7 +79,7 @@ function gitWorktrees(c: Config): Map<string, { branch: string | null; prunable:
     const at = lines.find((l) => l.startsWith("worktree "));
     if (!at) continue;
     const br = lines.find((l) => l.startsWith("branch "));
-    out.set(pathKey(longPath(at.slice(9))), { branch: br ? br.slice(7).replace(/^refs\/heads\//, "") : null, prunable: lines.some((l) => l.startsWith("prunable")) });
+    out.set(realKey(at.slice(9)), { branch: br ? br.slice(7).replace(/^refs\/heads\//, "") : null, prunable: lines.some((l) => l.startsWith("prunable")) });
   }
   return out;
 }
@@ -96,6 +103,14 @@ function classify(c: Config, w: Worktree, full: boolean): void {
     w.why = why;
   };
   if (full) facts(c, w);
+  if (w.name === GATE_WORKTREE)
+    return decide(false, "the gate worktree of the merges");
+  if (w.name === OLD_GATE_WORKTREE) {
+    // Its merges take the lock before they use it; one in line has set its mind on it.
+    const L = locksOf(c), used = L.held(MERGE_LOCK).some((x) => x.name === MERGE_LOCK) || L.waiters(MERGE_LOCK).length > 0;
+    return decide(!used, `the gate worktree of VixTab 1.0${used ? ", whose merges may still use it: a merge runs" : `; merges test in ${GATE_WORKTREE} now`}`);
+  }
+  if (w.name === VERIFY_WORKTREE) return decide(false, `the worktree of the verification of main (vixtab verify)${c.verify ? "" : '; "verify" is false: git worktree remove --force it'}`);
   if (!w.id) return decide(false, "not a ticket worktree name");
   const st = stateOf(w.board);
   if (st === "doing") return decide(false, "⏳ DOING");
@@ -131,7 +146,7 @@ export function scanWorktrees(c: Config, full = true): Worktree[] {
       continue;
     }
     const id = isId(c, name.slice(3)) ? name.slice(3) : null;
-    const g = known.get(pathKey(longPath(folder)));
+    const g = known.get(realKey(folder));
     const w: Worktree = {
       folder, name, id,
       board: id ? (rows.get(id) ?? "") : "",
@@ -213,7 +228,7 @@ function deleteBuilds(W: string, m: Measure, only?: (path: string) => boolean): 
 /** Delete a local branch whose every commit is on main (never main itself; git refuses one checked out elsewhere). */
 function dropMergedBranch(c: Config, branch: string | null): void {
   if (!branch || branch === c.branch) return;
-  if (git(c.repo, "rev-parse", "-q", "--verify", `refs/heads/${branch}`).code !== 0) return;
+  if (!refAt(c.repo, `refs/heads/${branch}`)) return;
   if (git(c.repo, "rev-list", "--count", `${mainRef(c)}..refs/heads/${branch}`).out.trim() !== "0") return;
   if (git(c.repo, "branch", "-q", "-D", branch).code === 0) console.log(`Deleted branch ${branch} (every commit is on ${mainRef(c)}).`);
 }
@@ -221,13 +236,32 @@ function dropMergedBranch(c: Config, branch: string | null): void {
 // ── doctor's line ───────────────────────────────────────────────────────────────────────────────────────────────────────
 /** How many ticket worktrees there are and which are leftovers. No sizes: doctor --brief runs before every batch. */
 export function worktreeCheck(c: Config): Check {
-  const ws = scanWorktrees(c, false);
+  const ws = scanWorktrees(c, false).filter((w) => w.name !== GATE_WORKTREE && w.name !== VERIFY_WORKTREE); // the gate's has its own line: gateWorktreeCheck
   if (!ws.length) return { status: "OK", name: "worktrees", detail: `no ticket worktrees in ${native(c.home)}` };
   const left = ws.filter((w) => w.leftover);
   const head = `${ws.length} ticket worktree(s) in ${native(c.home)}`;
   return left.length
     ? { status: "WARN", name: "worktrees", detail: `${head}, ${left.length} leftover(s): ${left.map(label).join(", ")}`, fix: "vixtab worktree list (sizes), then vixtab worktree prune (--dry-run first)" }
     : { status: "OK", name: "worktrees", detail: `${head}, no leftovers (sizes: vixtab worktree list)` };
+}
+
+/**
+ * doctor's line for the gate worktree: where, its size and build folders (`sizes`; not for --brief, which
+ * runs before every batch), its last use and setup. null: not there.
+ */
+export function gateWorktreeCheck(c: Config, sizes: boolean): Check | null {
+  const G = gateWorktreeOf(c), name = "gate worktree";
+  if (!existsSync(G)) return null;
+  const s = readGateState(c);
+  if (!s)
+    return { status: "WARN", name, detail: `${native(G)} is not a worktree git knows`, fix: "the next merge that tests there removes it and creates a new one" };
+  const ago = (iso: string) => `${fmtDuration(Math.max(0, Date.now() - Date.parse(iso)))} ago`;
+  const m = sizes ? measure(G) : null;
+  const builds = m?.builds.filter((b) => b.size > 0).map((b) => `${b.path} ${fmtBytes(b.size)}`).join(", ");
+  const detail =
+    `${native(G)}${m ? `: ${fmtBytes(m.size)}${builds ? ` (${builds})` : ""}` : ""}, last used ${s.used ? `${ago(s.used.at)} by ${s.used.by} at ${s.used.sha.slice(0, 10)}` : "never"}` +
+    `, setup ${s.setup ? `${ago(s.setup.at)} (${fmtDuration(s.setup.ms)})` : c.setup ? "not run yet" : "none configured"}${s.busy ? `, a run since ${ago(s.busy.at)} (pid ${s.busy.pid})` : ""}`;
+  return { status: "OK", name, detail };
 }
 
 // ── The command ─────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -266,15 +300,59 @@ function list(c: Config, json: boolean): void {
   console.log("Sizes count each file once (hard links by file id); FREES leaves out files that also have a link outside the worktree (packages hardlinked from a cache).");
 }
 
+/** Remove leftover worktree `w`, whose sizes are `m` (keepsFiles: only its build folders, and it when nothing else is in it); the bytes freed. */
+async function removeFolder(c: Config, w: Worktree, m: Measure, keepsFiles: boolean): Promise<number> {
+  // What stayed of a folder that could not be deleted completely (its warning is printed); null: gone, or not known.
+  let left: Leftover | null = null;
+  if (!w.known) {
+    const inside = processesInside(w.folder); // the processes as they are now: the folders before it may have taken minutes
+    if (inside.length) {
+      console.log(`  kept: ${inside.length} process(es) run inside ${native(w.folder)} (vixtab procs list)`);
+      return 0;
+    }
+    if (keepsFiles) {
+      const builds = deleteBuilds(w.folder, m);
+      const r = clearTree(w.folder, true);
+      git(c.repo, "worktree", "prune");
+      if (w.id) dropMergedBranch(c, branchOf(c, w.id));
+      if (r.gone) console.log(`  removed ${native(w.folder)}, freed ${fmtBytes(m.frees)}`);
+      else console.log(`  build folders deleted (${fmtBytes(builds)}); ${r.stayed} file(s) stayed in ${native(w.folder)} — its ticket is not ✅ DONE: check them, then delete the folder`);
+      return r.gone ? m.frees : builds;
+    }
+    // Its ticket is done (its work is on main): everything goes, with the same rounds as ticket done.
+    const r: Cleared = await deleteTree(w.folder);
+    git(c.repo, "worktree", "prune");
+    if (w.id) dropMergedBranch(c, branchOf(c, w.id));
+    if (!r.gone) {
+      console.log(stayedWarning(w.folder, r, LEFTOVER_FIX, "  "));
+      left = { files: r.stayed, bytes: r.bytes };
+    }
+  } else {
+    // removeWorktree deletes the ticket's branch: only when it is the one checked out here (whose commits are all on main).
+    const own = w.id ? branchOf(c, w.id) : null;
+    try {
+      left = await removeWorktree(c, w.folder, w.id ?? w.name, !own || w.branch !== own, 5);
+    } catch (e) {
+      console.log(`  could not remove the worktree: ${firstLine(e)}`);
+    }
+    if (w.branch !== own) dropMergedBranch(c, w.branch);
+  }
+  if (!existsSync(w.folder)) {
+    console.log(`  removed ${native(w.folder)}, freed ${fmtBytes(m.frees)}`);
+    return m.frees;
+  }
+  const got = left ? Math.max(0, m.frees - left.bytes) : 0;
+  console.log(`  freed about ${fmtBytes(got)}; the rest stayed (see above) — run vixtab worktree prune again once nothing holds it`);
+  return got;
+}
+
 async function prune(c: Config, dryRun: boolean, build: boolean): Promise<void> {
   const ws = scanWorktrees(c, false);
   const go = ws.filter((w) => w.leftover);
   const stay = ws.filter((w) => !w.leftover);
   // --build: the worktrees that stay, except the ones a session works in.
-  const lighten = build ? stay.filter((w) => w.known && !["doing", "ask"].includes(stateOf(w.board)) && !w.holder) : [];
-  // The process list is read once, and only when something is about to be deleted without removeWorktree (which stops them).
-  let list: ReturnType<typeof platform.processes> | null = null;
-  const procs = () => (list ??= platform.processes());
+  // Never those of the gate worktrees: they keep the runs there warm, and one of VixTab 1.0 that stays is in use.
+  const lighten = build ? stay.filter((w) => w.known && ![GATE_WORKTREE, OLD_GATE_WORKTREE, VERIFY_WORKTREE].includes(w.name) && !["doing", "ask"].includes(stateOf(w.board)) && !w.holder) : [];
   if (dryRun) console.log("Dry run: nothing is deleted.");
   if (!go.length) console.log(`No leftover worktrees in ${native(c.home)}.`);
   else console.log(`${dryRun ? "Would remove" : "Removing"} ${go.length} leftover worktree(s):`);
@@ -292,49 +370,16 @@ async function prune(c: Config, dryRun: boolean, build: boolean): Promise<void> 
       continue;
     }
     console.log(`\n${label(w)} (${w.why}):`);
-    // What stayed of a folder that could not be deleted completely (its warning is printed); null: gone, or not known.
-    let left: Leftover | null = null;
-    if (!w.known) {
-      const inside = processesInside(w.folder, procs());
-      if (inside.length) {
-        console.log(`  kept: ${inside.length} process(es) run inside ${native(w.folder)} (vixtab procs list)`);
-        continue;
-      }
-      if (keepsFiles) {
-        const builds = deleteBuilds(w.folder, m);
-        const r = clearTree(w.folder, true);
-        git(c.repo, "worktree", "prune");
-        if (w.id) dropMergedBranch(c, branchOf(c, w.id));
-        freed += r.gone ? m.frees : builds;
-        if (r.gone) console.log(`  removed ${native(w.folder)}, freed ${fmtBytes(m.frees)}`);
-        else console.log(`  build folders deleted (${fmtBytes(builds)}); ${r.stayed} file(s) stayed in ${native(w.folder)} — its ticket is not ✅ DONE: check them, then delete the folder`);
-        continue;
-      }
-      // Its ticket is done (its work is on main): everything goes, with the same rounds as ticket done.
-      const r: Cleared = await deleteTree(w.folder);
-      git(c.repo, "worktree", "prune");
-      if (w.id) dropMergedBranch(c, branchOf(c, w.id));
-      if (!r.gone) {
-        console.log(stayedWarning(w.folder, r, LEFTOVER_FIX, "  "));
-        left = { files: r.stayed, bytes: r.bytes };
-      }
-    } else {
-      // removeWorktree deletes the ticket's branch: only when it is the one checked out here (whose commits are all on main).
-      const own = branchOf(c, w.id!);
-      try {
-        left = await removeWorktree(c, w.folder, w.id!, w.branch !== own, 5);
-      } catch (e) {
-        console.log(`  could not remove the worktree: ${firstLine(e)}`);
-      }
-      if (w.branch !== own) dropMergedBranch(c, w.branch);
+    // Held while it goes, however long that takes: a merge of VixTab 1.0 that starts meanwhile waits, then makes it anew.
+    const free = w.name === OLD_GATE_WORKTREE ? locksOf(c).tryTake(MERGE_LOCK, "vixtab worktree prune") : () => {};
+    if (!free) {
+      console.log("  kept: a merge runs, which may use it");
+      continue;
     }
-    if (!existsSync(w.folder)) {
-      freed += m.frees;
-      console.log(`  removed ${native(w.folder)}, freed ${fmtBytes(m.frees)}`);
-    } else {
-      const got = left ? Math.max(0, m.frees - left.bytes) : 0;
-      freed += got;
-      console.log(`  freed about ${fmtBytes(got)}; the rest stayed (see above) — run vixtab worktree prune again once nothing holds it`);
+    try {
+      freed += await removeFolder(c, w, m, keepsFiles);
+    } finally {
+      free();
     }
   }
   if (!dryRun) git(c.repo, "worktree", "prune");
@@ -353,7 +398,7 @@ async function prune(c: Config, dryRun: boolean, build: boolean): Promise<void> 
     };
     const bs = m.builds.filter((b) => b.size > 0 && ignored(b.path));
     if (!bs.length) continue;
-    if (!dryRun && processesInside(w.folder, procs()).length) {
+    if (!dryRun && processesInside(w.folder).length) {
       console.log(`${label(w)}: build folders kept — a process runs inside ${native(w.folder)}`);
       continue;
     }
@@ -367,8 +412,13 @@ async function prune(c: Config, dryRun: boolean, build: boolean): Promise<void> 
   if (go.length || buildFreed) console.log(`${dryRun ? "Would free" : "Freed"} ${fmtBytes(freed + buildFreed)}.`);
 }
 
+export const OPTIONS: Options = {
+  list: "--json",
+  prune: "--dry-run --build",
+};
+
 export async function worktree(argv: string[]): Promise<void> {
-  const a = parseArgs(argv);
+  const a = parseArgs(argv, specOf(argv, OPTIONS));
   const action = a._[0];
   if (action !== "list" && action !== "prune") fail("usage: vixtab worktree list [--json] | prune [--dry-run] [--build]", 2);
   const c = loadConfig();

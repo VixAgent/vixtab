@@ -15,7 +15,9 @@
 // Everything is computed from a CapHost so tests can describe a machine (a fake cgroup tree in a temp folder, probes).
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { which } from "../core/program.ts";
 import { run } from "../core/run.ts";
+import type { CapHit } from "./types.ts";
 
 export const CAP_MODES = ["auto", "systemd", "cgroup", "prlimit", "none"] as const;
 export type CapMode = (typeof CAP_MODES)[number];
@@ -129,18 +131,18 @@ export const capIsStrong = (p: CapPlan) => p.kind === "systemd" || p.kind === "c
 
 /**
  * The command line that runs `cmd` capped and at low CPU priority (`low` = false: at the priority of this process, the
- * locked phase of a merge). `cgroupDir` is the run's child cgroup (from `prepareCgroup`). Each wrapper execs the next, so the
- * PID of the started process stays the PID of the run.
+ * locked phase of a merge). `at`: the run's child cgroup (from `prepareCgroup`), or the name its scope gets. Each wrapper execs the
+ * next, so the PID of the started process stays the PID of the run. `found`: the file of a wrapper.
  */
-export function cappedArgv(p: CapPlan, cmd: string[], capMB: number, cgroupDir?: string, low = true): string[] {
-  const inner = low ? ["nice", "-n", "10", ...cmd] : cmd;
+export function cappedArgv(p: CapPlan, cmd: string[], capMB: number, at?: string, low = true, found = (name: string) => name): string[] {
+  const inner = low ? [found("nice"), "-n", "10", ...cmd] : cmd;
   switch (p.kind) {
     case "systemd":
-      return ["systemd-run", ...(p.user ? ["--user"] : []), "--scope", "-q", "-p", `MemoryMax=${capMB}M`, "-p", "MemorySwapMax=4G", ...(low ? ["--nice=10"] : []), "--", ...cmd];
+      return [found("systemd-run"), ...(p.user ? ["--user"] : []), "--scope", "-q", ...(at ? [`--unit=${at}`] : []), "-p", `MemoryMax=${capMB}M`, "-p", "MemorySwapMax=4G", ...(low ? ["--nice=10"] : []), "--", ...cmd];
     case "cgroup":
-      if (!cgroupDir) throw new Error("cappedArgv: a cgroup plan needs the run's cgroup (prepareCgroup)");
+      if (!at) throw new Error("cappedArgv: a cgroup plan needs the run's cgroup (prepareCgroup)");
       // The shell moves itself into the cgroup, then becomes the command: nothing runs outside the cap.
-      return ["sh", "-c", 'echo $$ > "$1/cgroup.procs" || exit 125; shift; exec "$@"', "vixtab-cap", cgroupDir, ...inner];
+      return [found("sh"), "-c", 'echo $$ > "$1/cgroup.procs" || exit 125; shift; exec "$@"', "vixtab-cap", at, ...inner];
     case "prlimit":
       return [p.bin, `--as=${capMB * PRLIMIT_FACTOR * 1048576}`, "--", ...inner];
     case "none":
@@ -183,6 +185,35 @@ export function prepareCgroup(p: Extract<CapPlan, { kind: "cgroup" }>, capMB: nu
   return dir;
 }
 
+/**
+ * What the kernel counted in a run's cgroup. `oom`: how often an allocation was about to fail at this group's own limit. Not `oom_kill`: that one
+ * also counts what was killed because the machine had no memory left.
+ */
+export function cgroupHit(dir: string): CapHit | null {
+  try {
+    if (!Number(/^oom (\d+)$/m.exec(readFileSync(join(dir, "memory.events"), "utf8"))?.[1])) return null;
+  } catch {
+    return null; // gone, or no memory controller
+  }
+  try {
+    return { peakMB: Number(readFileSync(join(dir, "memory.peak"), "utf8")) / 1048576 || null };
+  } catch {
+    return { peakMB: null }; // Linux before 5.19
+  }
+}
+
+/** The properties of a scope that scopeHit reads. */
+export const SCOPE_PROPERTIES = ["ActiveState", "Result", "MemoryMax", "MemoryPeak"];
+/**
+ * What systemd says of a run's scope (`systemctl show`), which it keeps when the kernel killed something in it (systemd 253 and later; an older one
+ * says nothing). A peak below the limit: the machine had no memory left, which is not the cap's.
+ */
+export function scopeHit(show: string): CapHit | null {
+  const of = (k: string) => new RegExp(`^${k}=(.*)$`, "m").exec(show)?.[1] ?? "", bytes = (k: string) => (/^\d+$/.test(of(k)) && Number(of(k)) < 2 ** 63 ? Number(of(k)) : null);
+  const peak = bytes("MemoryPeak"), max = bytes("MemoryMax");
+  return of("Result") !== "oom-kill" || (peak !== null && max !== null && peak < max) ? null : { peakMB: peak && peak / 1048576 };
+}
+
 /** Remove a run's cgroup; the kernel refuses while a process is still in it (that is fine: a later run sweeps it). */
 export function removeCgroup(dir: string): void {
   try {
@@ -222,6 +253,6 @@ export function linuxHost(): CapHost {
         return false;
       }
     },
-    which: (n) => Bun.which(n),
+    which: (n) => which(n),
   };
 }

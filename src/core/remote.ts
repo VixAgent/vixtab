@@ -2,14 +2,15 @@
 // it: the connection file (url + token, readable by the current user only), the HTTP client, the jobs cache that
 // `vixtab remote watch` keeps for other processes, the tabs `remote open` opened, and matching a job's repository to a clone.
 // The token is never printed, logged or put in an error message.
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { VERSION } from "../version.ts";
 import { CACHE } from "./bridge.ts";
 import { Locks } from "./locks.ts";
 import { prefsDir, readPrefs, savePrefs } from "./prefs.ts";
+import { system32 } from "./program.ts";
 import { run } from "./run.ts";
-import { IS_WIN, VixError, fail, native, norm, nowIso, sleep, writeAtomic } from "./util.ts";
+import { IS_WIN, VixError, fail, native, norm, nowIso, replaceFile, sleep, writeAtomic } from "./util.ts";
 
 // ── Files ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 export const connFile = () => join(prefsDir(), "remote.json");
@@ -80,25 +81,15 @@ export function writePrivate(file: string, text: string): void {
     if (IS_WIN) restrictToUser(tmp);
     else chmodSync(tmp, 0o600);
     writeFileSync(tmp, text);
-    for (let i = 0; ; i++) {
-      try {
-        renameSync(tmp, file);
-        break;
-      } catch (e: any) {
-        if (i >= 20 || !/^(EPERM|EBUSY|EACCES)$/.test(e?.code ?? "")) throw e;
-        Bun.sleepSync(10 + 10 * i);
-      }
-    }
+    replaceFile(tmp, file);
   } finally {
     rmSync(tmp, { force: true });
   }
   if (!IS_WIN) chmodSync(file, 0o600);
 }
 
-/** A Windows tool by its full path: Git for Windows puts a coreutils whoami.exe ahead of System32's on PATH. */
-const system32 = (exe: string) => join(process.env.SystemRoot ?? process.env.windir ?? "C:\\Windows", "System32", exe);
-
 function restrictToUser(file: string): void {
+  // By their full paths: Git for Windows puts a coreutils whoami.exe ahead of System32's on PATH.
   const sid = /S-1-[\d-]+/.exec(run([system32("whoami.exe"), "/user", "/fo", "csv", "/nh"]).out)?.[0];
   if (!sid) fail("cannot find the current user's SID (whoami /user): the token is not stored", 1);
   const r = run([system32("icacls.exe"), native(file), "/inheritance:r", "/grant:r", `*${sid}:F`]);

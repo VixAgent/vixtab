@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { formatUsage, ticketUsage } from "../src/commands/ticket.ts";
+import { formatUsage, ticketUsage } from "../src/core/ticketusage.ts";
 import { messageTokens, resultTokens, transcriptPath, transcriptTokens } from "../src/core/claude.ts";
 import type { Config } from "../src/core/config.ts";
 import type { TabEvent } from "../src/core/tabs.ts";

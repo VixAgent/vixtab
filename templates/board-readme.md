@@ -10,13 +10,14 @@ project. Its git history records every claim, question, answer and status change
 1. Claim: `vixtab ticket claim <id> --as <session>` — locks the ticket, creates its worktree and branch, marks it ⏳ DOING, and
    prints the ticket file (on this board).
 2. Work only inside that worktree. Commit only the files you changed (never `git add -A`).
-3. Merge: `vixtab ticket merge <id> -- <test command>` — merges are serialized, rebased on `{{branch}}` and tested after the rebase;
-   red tests are never pushed.
-4. Fill in `## Answer` in the ticket file on this board, then `vixtab ticket done <id>` — it commits the answer and ✅ DONE here,
-   and removes the worktree.
+3. Fill in `## Answer` in the ticket file on this board.
+4. Hand over: `vixtab ticket hand-over <id>` (`-- <test command>` when the project has no `tests`) — the merge worker puts it on the
+   newest `{{branch}}` together with the other tickets, tests them once, pushes, marks it ✅ DONE here and removes the worktree. Red
+   tests are never pushed: the ticket that made them red comes back (⏳ RETURNED); fix it and hand it over again.
+   (`vixtab ticket merge <id>` does the same and waits; then `vixtab ticket done <id>`.)
 5. Stuck or unclear: `vixtab ticket ask <id> "<question>"` — ❓ ASK; the orchestrator answers.
 
-Status values: ☐ TODO · ⏳ DOING (session) · ❓ ASK (session) · ✅ DONE (session). Do not edit the Status column by hand: VixTab
+Status values: ☐ TODO · ⏳ DOING (session) · ❓ ASK (session) · ⏳ HANDED OVER (session) · ⏳ RETURNED (session) · ✅ DONE (session). Do not edit the Status column by hand: VixTab
 writes it under a lock, so tickets claimed or finished at the same moment never conflict. **After** lists tickets that must be
 merged first.
 
