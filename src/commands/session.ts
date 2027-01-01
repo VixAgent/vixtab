@@ -499,6 +499,7 @@ async function passGate(c: Config, label: string, track: OpenTrack, o: OpenOptio
     release = await L.take("session-open", o.waitMs + o.gateWaitMs, `open ${label}`, { queue: true, onWait });
   } catch (e) {
     if (e instanceof GateClosed) fail(`NOT OPENED: ${label}: resource gate closed — ${e.message} (the opener ahead waits for it; pass --wait-gate to wait too)`, 6);
+    if (e instanceof VixError) fail(`NOT OPENED: ${label}: ${e.message}`, 6); // nobody can take it: no room on the drive
     fail(`NOT OPENED: ${label}: ${(e as Error).message} — waited ${Math.round(o.waitMs / 1000)} s in line (--wait); vixtab session queue shows the line`, 6);
   }
   lap("queue");
@@ -805,7 +806,7 @@ export async function openHeadless(c: Config, rawName: string, o: OpenOptions, d
   const L = locksOf(c);
   const claimName = `open-${labelKey(label)}`;
   // A supervisor that resumes its own run waits for the label: the command that opened the run may still be printing it.
-  const claim = resume?.own ? await L.take(claimName, 120_000, `resume ${label}`).catch(() => null) : L.tryTake(claimName, `open ${label}`);
+  const claim = resume?.own ? await L.take(claimName, 120_000, `resume ${label}`).catch((e) => (e instanceof VixError ? Promise.reject(e) : null)) : L.tryTake(claimName, `open ${label}`);
   if (!claim) {
     const w = L.owner(claimName);
     fail(`"${label}" is being opened right now by another command (pid ${w?.pid ?? "?"}, since ${w?.at ?? "?"})`, 5);

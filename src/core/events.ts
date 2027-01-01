@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { Locks } from "./locks.ts";
 import { nowIso } from "./util.ts";
 
-export const EVENT_TYPES = ["claimed", "session_started", "ask", "answered", "handed-over", "merged", "pushed", "done", "failed", "exit", "released", "usage_wait", "conflict-ahead", "main-red", "main-green"] as const;
+export const EVENT_TYPES = ["claimed", "session_started", "ask", "answered", "handed-over", "merged", "pushed", "done", "failed", "exit", "released", "usage_wait", "conflict-ahead", "main-red", "main-green", "no-room"] as const;
 export type EventType = (typeof EVENT_TYPES)[number];
 export type VixEvent = { seq: number; at: string; type: EventType; id: string; [field: string]: unknown };
 /** What the events need of the config (tests pass bare folders). */

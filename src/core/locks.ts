@@ -1,14 +1,21 @@
 // Named locks that work the same on NTFS and ext4: a lock is a directory created with mkdir, holding owner.json. Who holds it is
 // decided by owner.json alone: it goes in whole and only when there is none (written next to the folder, then hard-linked), so
-// of two takers that meet in one folder, whatever stalls came before, one gets it and the other backs off.
+// of two takers that meet in one folder, whatever stalls came before, one gets it and the other backs off. When it cannot be
+// written (no room on the drive), the lock is not taken: what was made of it goes, and the taker's error says why (its cause is
+// the system's error).
 //  - The owner died (same host, pid gone, or the pid now belongs to a process that started later): the next caller removes the
 //    lock. One remover at a time, held by a lock of the operating system (oneRemover) that ends with its process and never by
 //    age: a remover that stalls keeps the others out, so what it judged is still what it removes.
 //  - No owner.json for 10 s (a taker died or stalls after its mkdir, or a release was cut short): the next caller puts its own
-//    in. No removal, so nothing can be removed from under a late taker. The 10 s are for an older vixtab, which writes its
-//    owner without looking whether there is one.
-//  - owner.json is there but cannot be read: held. Text that names no owner (a machine that crashed while writing) counts as
-//    abandoned once the machine has started since.
+//    in. No removal, so nothing can be removed from under a late taker. The 10 s (TAKING_MS) are for a vixtab up to 1.0.1, which
+//    writes its owner without looking whether there is one, and which itself gives such a folder up after that time.
+//  - owner.json is there and names no owner (its writer met a full drive up to 1.1.0, or ended in the middle): left to its writer
+//    for the same 10 s, then held as long as a process has it open for writing, which the operating system is asked
+//    (platform.nobodyWrites). Every version writes it through the handle that it made it with, and has not got the lock when that
+//    fails: so what no process writes any more is nobody's, and the next caller removes it. The answer alone is not enough: Linux
+//    shows a new file a moment before it counts the process that is making it as a writer. Where the system cannot say, it is held
+//    until the machine has started since.
+//  - owner.json is there but cannot be read: held.
 // An older vixtab next to this one keeps to its own rules (removal by age, 5 s): between the two the old small risk stays.
 //
 // Waiting can be first come, first served (take with `queue`): each waiter writes a ticket into <name>.queue/, named by the
@@ -16,12 +23,12 @@
 // so a waiter that was killed falls out of line. The holder can publish what it is doing (status) for the waiters to show.
 // (An older vixtab may order the line of "merge-main" by how long its waiters expect to hold it: whoever says nothing of that
 // keeps its arrival order there, and everybody before it, so the two never wait for each other with the lock free.)
-import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmdirSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, rmdirSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, uptime } from "node:os";
 import { dirname, join } from "node:path";
 import { platform } from "../platform/index.ts";
 import { alive } from "./proc.ts";
-import { sleep, tidy, writeAtomic } from "./util.ts";
+import { insist, native, orSay, sleep, tidy, writeAtomic } from "./util.ts";
 
 /**
  * started: the owner process's platform.startKey, to tell its pid from a reused one; 0 or absent = unknown. since: when it
@@ -79,19 +86,31 @@ export function gone(o: Owner): boolean {
   const s = o.started ? platform.startKey(o.pid) : 0;
   return s > 0 && Math.abs(s - o.started!) > 2000;
 }
+/** How long a lock that names nobody, without an owner.json or with an empty one, is left to whoever may be taking it. */
+const TAKING_MS = 10_000;
+/** `at`, the file's time of such a lock, is that short ago. A time to come is of a clock that was set back since: it says no more than an old one. */
+const justNow = (at: number) => Math.abs(Date.now() - at) <= TAKING_MS;
 /** The lock's owner is gone for good (never for a missing owner.json: that folder is not removed but filled, see tryTake). */
 function abandoned(d: string, s: Seen): boolean {
   if (s.owner) return gone(s.owner);
   if (s.text === null) return false;
+  const file = join(d, "owner.json");
   try {
-    return statSync(join(d, "owner.json")).mtimeMs < Date.now() - uptime() * 1000; // whoever wrote that ended with the machine
+    const at = statSync(file).mtimeMs;
+    if (at < Date.now() - uptime() * 1000) return true; // whoever wrote that ended with the machine
+    if (justNow(at)) return false;
   } catch {
     return false;
   }
+  return platform.nobodyWrites(file) && readSeen(d).text === s.text; // read after that was asked: these are its last words
 }
 
-/** Seams for tests: called after the lock folder is made (before its owner goes in), and right before an abandoned lock is removed. */
-export const lockHooks: { created?: (d: string) => void; beforeRemove?: (d: string) => void } = {};
+/**
+ * Seams for tests: called after the lock folder is made (before its owner goes in), and right before an abandoned lock is removed;
+ * write: when a file for the owner is there and its words are not (it may be slow, or throw as a full drive does); link: before the
+ * hard link (it throws as a drive without them does).
+ */
+export const lockHooks: { created?: (d: string) => void; beforeRemove?: (d: string) => void; write?: (file: string) => void; link?: () => void } = {};
 
 /** Windows refuses what another program has open: `act` is tried again for about 2 s (`tries` 20). false: refused to the end. */
 function patiently(act: () => void, tries = 20): boolean {
@@ -172,24 +191,45 @@ function removeAbandoned(d: string, judged: Seen): void {
   });
 }
 
-/** Put `text` into lock folder d as its owner.json, whole and only when it has none. false: it has one, or the folder is gone. */
+/** Make `file`, which must not be there, with `text`; throws, and leaves none, when that cannot be written. */
+function create(file: string, text: string): void {
+  const fd = openSync(file, "wx");
+  let open = true;
+  try {
+    lockHooks.write?.(file);
+    writeFileSync(fd, text);
+    open = false; // whatever the close says: some drives say only then that there was no room
+    closeSync(fd);
+  } catch (e) {
+    tidy(file); // before the close: nobody has taken it for left and put another one there
+    if (open) closeSync(fd);
+    throw e;
+  }
+}
+
+/**
+ * Put `text` into lock folder d as its owner.json, whole and only when it has none. false: it has one, or the folder is gone.
+ * Throws when it cannot be written.
+ */
 function placeOwner(d: string, text: string): boolean {
   const own = `${d}.${tag()}.tmp`, target = join(d, "owner.json");
+  insist(() => create(own, text));
   try {
-    writeFileSync(own, text);
+    lockHooks.link?.();
     linkSync(own, target);
     return true;
   } catch (e: any) {
     if (/^(EEXIST|ENOENT)$/.test(e?.code ?? "")) return false;
-    // No hard links here (FAT, some network shares): an exclusive create. A reader may find it empty for a moment: held.
-    try {
-      writeFileSync(target, text, { flag: "wx" });
-      return true;
-    } catch {
-      return false;
-    }
   } finally {
     tidy(own);
+  }
+  // No hard links here (FAT, some network shares): an exclusive create. A reader may find it empty for a moment: held.
+  try {
+    create(target, text);
+    return true;
+  } catch (e: any) {
+    if (/^(EEXIST|ENOENT|EPERM|EBUSY|EACCES)$/.test(e?.code ?? "")) return false; // the last 3: Windows, one that is just being deleted
+    throw e;
   }
 }
 
@@ -224,19 +264,29 @@ export class Locks {
   path = (name: string) => join(this.dir, `${name}.lock`);
   owner = (name: string) => readOwner(this.path(name));
 
-  /** The lock's owner.json is there but names nobody now: the lock is held (vixtab lock --show says so). */
-  unreadable = (name: string) => {
-    const s = readSeen(this.path(name));
-    return s.there && !s.owner;
+  /** The lock's owner.json is there but names nobody now (vixtab lock --show says so): "held", or "left" by a writer that is gone; null: it names one, or there is none. */
+  unreadable = (name: string): "held" | "left" | null => {
+    const d = this.path(name), s = readSeen(d);
+    return !s.there || s.owner ? null : abandoned(d, s) ? "left" : "held";
   };
 
-  /** One attempt. Returns a release function, or null when someone else holds the lock. `more`: extra owner fields. */
+  /**
+   * One attempt. Returns a release function, or null when someone else holds the lock; throws when nobody can take it, as it
+   * cannot be written (no room on its drive). `more`: extra owner fields.
+   */
   tryTake(name: string, note = "", more: Partial<Owner> = {}): Held | null {
+    return this.about(name, () => this.attempt(name, note, more));
+  }
+  /** `f`, which reads or writes a part of lock `name`: its error says which lock, and where. */
+  private about = <T>(name: string, f: () => T): T => orSay(`the lock ${name} cannot be taken in ${native(this.dir)}`, f);
+  private attempt(name: string, note: string, more: Partial<Owner>): Held | null {
     mkdirSync(this.dir, { recursive: true });
     const d = this.path(name), owner = me(note, more), text = JSON.stringify(owner);
     for (let i = 0; i < 3; i++) {
+      let made = false;
       try {
         mkdirSync(d);
+        made = true;
         lockHooks.created?.(d);
       } catch (e: any) {
         if (e?.code !== "EEXIST") {
@@ -256,18 +306,26 @@ export class Locks {
         }
         if (seen.there) return null;
         try {
-          if (Date.now() - statSync(d).mtimeMs <= 10_000) return null; // its taker is about to put its owner in
+          if (justNow(statSync(d).mtimeMs)) return null; // its taker is about to put its owner in
         } catch {
           continue; // released just now
         }
       }
-      if (placeOwner(d, text)) return this.holding(d, owner, text); // else somebody else's by now: look again
+      try {
+        if (placeOwner(d, text)) return this.holding(name, owner, text); // else somebody else's by now: look again
+      } catch (e) {
+        try {
+          if (made) rmdirSync(d);
+        } catch {} // another one's by now
+        throw e;
+      }
     }
     return null;
   }
 
-  /** This process holds lock folder d, whose owner.json says `text` (`owner`). */
-  private holding(d: string, owner: Owner, text: string): Held {
+  /** This process holds lock `name`, whose owner.json says `text` (`owner`). */
+  private holding(name: string, owner: Owner, text: string): Held {
+    const d = this.path(name);
     /** Free it, unless it is another one's by now. false: owner.json could not be removed. */
     const free = (tries?: number): boolean => {
       const now = readSeen(d);
@@ -289,7 +347,7 @@ export class Locks {
     const tell = (changed: Partial<Owner>) => {
       const now = { ...owner, ...changed }, said = JSON.stringify(now), there = readSeen(d).text;
       if (released || said === text || (there !== null && there !== text)) return; // let go, no news, or another one's by now
-      writeAtomic(join(d, "owner.json"), said);
+      this.about(name, () => writeAtomic(join(d, "owner.json"), said));
       [owner, text] = [now, said];
     };
     const give = async (pid: number): Promise<boolean> => {
@@ -317,8 +375,8 @@ export class Locks {
         if (o.pid === from) continue;
         if (o.pid === process.pid && o.host === hostname()) {
           const owner = me(note), text = JSON.stringify(owner);
-          writeAtomic(join(d, "owner.json"), text);
-          return this.holding(d, owner, text);
+          this.about(name, () => writeAtomic(join(d, "owner.json"), text));
+          return this.holding(name, owner, text);
         }
       }
       return this.tryTake(name, note);
@@ -348,7 +406,7 @@ export class Locks {
   waiters(name: string): Waiter[] {
     const d = this.queueDir(name);
     if (!existsSync(d)) return [];
-    const out: Waiter[] = [], names = readdirSync(d);
+    const out: Waiter[] = [], names = this.about(name, () => readdirSync(d));
     sweepTemps(d, names);
     for (const f of names.filter((x) => x.endsWith(".json")).sort()) {
       const p = join(d, f);
@@ -373,7 +431,6 @@ export class Locks {
    */
   standInLine(name: string, note = "", claim: Partial<Owner> = {}, since = Date.now()): LineTicket {
     const d = this.queueDir(name);
-    mkdirSync(d, { recursive: true });
     const file = join(d, `${String(since).padStart(15, "0")}-${process.pid}-${Math.random().toString(36).slice(2, 8)}.json`);
     let said = "";
     const write = () => {
@@ -383,7 +440,10 @@ export class Locks {
     };
     const erase = () => void tidy(file); // left behind: it goes stale in a minute
     let last = Date.now();
-    write();
+    this.about(name, () => {
+      mkdirSync(d, { recursive: true });
+      write();
+    });
     process.once("exit", erase);
     return {
       file,

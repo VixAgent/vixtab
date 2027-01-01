@@ -251,7 +251,7 @@ export function buildTimeline(inp: TimelineInput): Timeline {
   // Events, in order: the lifecycle of each ticket.
   const timed: { d: Draft; e: VixEvent; at: number }[] = [];
   for (const e of [...inp.events].sort((a, b) => a.seq - b.seq)) {
-    if (!e.id || e.type === "usage_wait") continue;
+    if (!e.id || e.type === "usage_wait" || e.type === "no-room") continue; // a ticket stays what it was: the wait for its batch goes on
     const at = ms(e.at);
     if (!Number.isFinite(at)) continue;
     if (e.type === "main-red" || e.type === "main-green") {

@@ -1,5 +1,5 @@
 // vixtab board path | write | migrate — the private board (<home>/board), and moving a board made by older versions into it.
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { type Args, type Options, has, parseArgs, specOf, str } from "../core/args.ts";
 import { parseRows, withCurrentProtocol } from "../core/board.ts";
@@ -8,7 +8,7 @@ import { type Config, defaultHome, idPattern, isOwnId, loadConfig, mainRef } fro
 import { activeTickets } from "../core/claims.ts";
 import { commitOnMainHeld, locksOf } from "../core/maingit.ts";
 import { git, gitBytes, gitOk } from "../core/run.ts";
-import { fail, native } from "../core/util.ts";
+import { fail, native, saveTexts } from "../core/util.ts";
 
 export const HELP = `vixtab board — the private ticket board
 
@@ -152,15 +152,16 @@ async function migrate(c: Config, a: Args): Promise<void> {
       const cfg = existsSync(cfgRepo) ? { from: native(cfgRepo), data: readFileSync(cfgRepo) } : cfgOnMain ? { from: `${ref}:${CONFIG}`, data: blob(c, sha, CONFIG) } : null;
       if (cfg) console.log(`${v("Would copy", "Copying")} ${cfg.from} to ${native(cfgTarget)}${existsSync(cfgTarget) ? " (replacing the one there, which was not in use)" : ""}.`);
       if (!dry) {
+        // First, as a migration that ends here can be made again: once the board is private, it copies no config any more.
+        if (cfg) saveTexts({ [cfgTarget]: cfg.data });
         const files = Object.fromEntries(onMain.map((p) => [p.slice(c.board.length + 1), blob(c, sha, p)]));
-        createBoard(c, files, `import from ${ref} at ${sha.slice(0, 12)}`);
+        if (!(await createBoard(c, files, `import from ${ref} at ${sha.slice(0, 12)}`))) fail(`Not migrated: another command has just made a board in ${native(B)}. Nothing was removed from ${ref}.`);
         // The protocol text above the table still describes the board on main; the import commit keeps the original.
         await commitOnBoard(c, "tickets: protocol text for the private board", (read) => {
           const readme = read("README.md");
           const next = readme === null ? null : withCurrentProtocol(c, readme);
           return next !== null && next !== readme ? { "README.md": next } : null;
         });
-        if (cfg) writeFileSync(cfgTarget, cfg.data);
       }
     }
 

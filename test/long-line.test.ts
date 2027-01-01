@@ -173,7 +173,7 @@ await Promise.all(runs);
     const [a, b, stopAt] = ["tty-a", "tty-b", "tty-stop"].map(file), p = vixtab({ stopAt, then: a, lines: [a, b].map((at) => `${stays(at)}; echo end`) }, true);
     await program(a, async (own) => {
       await program(b, async (other) => {
-        const rows = [...list().matchAll(/^[ A-Z]\s*\d+\s+\d+\s+(\d+)\s+(\d+)\s+(\S+)/gm)], of = (pid: number) => rows.find((m) => Number(m[2]) === pid)!;
+        const ps = await listed(own, other), of = (pid: number) => rowOf(ps, pid)!;
         expect([of(own)[1], of(own)[3]]).toEqual([of(other)[1], of(other)[3]]); // 1 group, 1 terminal
         expect(of(own)[3]).not.toBe("?");
         await stopped(stopAt, p, async () => (await ends(a, own), await goesOn(b, other)));
@@ -200,12 +200,20 @@ await Promise.all(runs);
 
   /** Git Bash's list of its processes. */
   const list = () => Bun.spawnSync([join(dirname(dirname(shellCommand("")[0])), "usr", "bin", "ps.exe"), "-e"]).stdout.toString();
+  /** Its line of a program: [, group, pid of Windows, terminal]. */
+  const rowOf = (ps: string, pid: number) => [...ps.matchAll(/^[ A-Z]\s*\d+\s+\d+\s+(\d+)\s+(\d+)\s+(\S+)/gm)].find((m) => Number(m[2]) === pid);
+  /** The list with all of `pids` in it: one that runs already may be missing there for a moment. */
+  const listed = async (...pids: number[]) => {
+    let ps = "";
+    await until(`Git Bash lists ${pids.join(", ")}`, () => ((ps = list()), pids.every((p) => rowOf(ps, p))), { pids: () => pids, say: () => ps });
+    return ps;
+  };
   test.skipIf(process.platform !== "win32")("a stop finds what descends from the run, and nothing else", async () => {
     const other = file("other"), mine = file("mine"), start = (at: string) => Bun.spawn(shellCommand(`(${stays(at)}) | cat`), { cwd: root, stdio: ["ignore", "ignore", "ignore"] });
     const [a, b] = [start(other), start(mine)];
     await program(other, async (pid) => {
       await program(mine, async (own) => {
-        const found = descendants([started(b.pid)!], list()).map((p) => p.pid);
+        const found = descendants([started(b.pid)!], await listed(own, pid)).map((p) => p.pid);
         expect([b.pid, own].every((x) => found.includes(x))).toBe(true);
         expect([a.pid, pid, process.pid].filter((x) => found.includes(x))).toEqual([]);
         await endRun(started(b.pid)!, async () => list(), LIMIT);
@@ -226,8 +234,8 @@ await Promise.all(runs);
         await endRun({ ...me, born: me.born - 1n }, async () => list(), LIMIT);
         // The first list names a process of the run's group that has ended meanwhile: its pid is that of a program started since.
         await endRun(started(run.pid)!, async () => {
-          const ps = list();
-          if (young) return ps;
+          if (young) return list();
+          const ps = await listed(own);
           young = bystander();
           const [, id, group] = [...ps.matchAll(/^[ A-Z]\s*(\d+)\s+\d+\s+(\d+)\s+(\d+)\s/gm)].map((m) => [m[3], m[1], m[2]]).find(([pid]) => Number(pid) === own)!;
           return `${ps}  ${Number(id) + 1} ${id} ${group} ${young.pid} ? 1 10:00:00 /usr/bin/x\n`;

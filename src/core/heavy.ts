@@ -54,13 +54,14 @@
 // An older CLI (before the pool was machine-wide) still takes slots in the project's folder; during an upgrade both run. A
 // 0.12 CLI reads the cap and the project of the new notes, not their CPUs: it does not count them.
 import { readdirSync } from "node:fs";
-import { totalmem } from "node:os";
+import { tmpdir, totalmem } from "node:os";
 import type { Config } from "./config.ts";
 import { type Held, type LineTicket, Locks, type Owner, type Waiter } from "./locks.ts";
 import { type RunSize, type SlotLine, appendLine, heavyTimelineFile, readSlotLines } from "./phaselog.ts";
 import { type Mem, EARLIER, less, noteOthers, readOthers, risen } from "./memory.ts";
 import { type MemoryKind, type Room, type Sample, judge, machineCpus, memoryNow, memoryText, mostHeld, sampleMachine } from "./resources.ts";
 import { fmtDuration } from "./format.ts";
+import { drivesOf } from "./room.ts";
 import { CPUS_ENV, SLOT_ENV, counted, defaultCpus, machineLocksDir, slotMarker } from "./heavyenv.ts";
 import { platform } from "../platform/index.ts";
 import { fmtMB, native, nowIso, sleep } from "./util.ts";
@@ -167,6 +168,8 @@ export function heavySlots(L = machineLocks()): HeavySlot[] {
     .map((h) => ({ ...h, ...parseSlotNote(h.owner.note) }))
     .sort((a, b) => Number(a.name.slice(6)) - Number(b.name.slice(6)));
 }
+/** The drives on which somebody else has a heavy run now: that of its project, and that of the temporary files. */
+export const othersOn = (): string[] => heavySlots().filter((s) => s.owner.pid !== process.pid).flatMap((s) => drivesOf([s.project, tmpdir()]).map((d) => d.name));
 /** The slots an older vixtab holds for merges that have their project's merge lock (heavy-locked-<n>), by number. */
 export function lockedSlots(L = machineLocks()): HeavySlot[] {
   return L.held(LOCKED)
@@ -600,6 +603,9 @@ export async function takeHeavySlot(
             for (let i = 1; i <= slots && !held; i++) held = L.tryTake((slot = `heavy-${i}`), note, more);
             if (!held) reason = `heavy-1…heavy-${slots} taken`;
           }
+        } catch (e) {
+          measured(() => meter?.end(), null);
+          throw e;
         } finally {
           gate();
         }

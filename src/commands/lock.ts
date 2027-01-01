@@ -25,8 +25,8 @@ export async function lock(argv: string[]): Promise<void> {
   if (!name || !/^[\w.-]+$/.test(name)) return void console.log(HELP);
   const L = isHeavyLock(name) ? machineLocks() : locksOf(loadConfig());
   if (has(a, "show")) {
-    const o = L.owner(name);
-    console.log(o ? `${name}: pid ${o.pid} (${alive(o.pid) ? "running" : "DEAD — the next caller takes it over"}) on ${o.host} since ${o.at} ${o.note}` : L.unreadable(name) ? `${name}: held, but its owner cannot be read (${native(join(L.path(name), "owner.json"))})` : `${name}: free`);
+    const o = L.owner(name), unreadable = L.unreadable(name);
+    console.log(o ? `${name}: pid ${o.pid} (${alive(o.pid) ? "running" : "DEAD — the next caller takes it over"}) on ${o.host} since ${o.at} ${o.note}` : !unreadable ? `${name}: free` : `${name}: ${unreadable === "left" ? "its owner was never written — the next caller takes it over" : "held, but its owner cannot be read"} (${native(join(L.path(name), "owner.json"))})`);
     return;
   }
   if (!a.rest.length) fail("missing command after --", 2);

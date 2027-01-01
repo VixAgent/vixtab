@@ -4,15 +4,16 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
-import { loadConfig } from "../src/core/config.ts";
-import { type PoolRun, YieldingSlot, heavySlotLines, heavyWaiters, machineLocks, startsAt, takeHeavySlot } from "../src/core/heavy.ts";
+import { type Config, loadConfig } from "../src/core/config.ts";
+import { type CpuClaim, type PoolRun, type SlotWork, YieldingSlot, heavySlotLines, heavyWaiters, machineLocks, startsAt, takeHeavySlot } from "../src/core/heavy.ts";
+import { lockHooks } from "../src/core/locks.ts";
 import { EARLIER, type Look, less, noteOthers, readOthers, risen } from "../src/core/memory.ts";
 import { heavyTimelineFile, readSlotLines } from "../src/core/phaselog.ts";
 import { type Limits, type Room, type Sample, judge, mostHeld } from "../src/core/resources.ts";
 import { native } from "../src/core/util.ts";
 import { platform } from "../src/platform/index.ts";
 import { pageFileGrowth } from "../src/platform/windows.ts";
-import { until } from "./wait.ts";
+import { type By, LIMIT, until } from "./wait.ts";
 
 const root = mkdtempSync(join(tmpdir(), "vixtab-memory-")), machine = join(root, "machine-locks");
 const env: Record<string, string | undefined> = { VIXTAB_MACHINE_LOCKS: machine, VIXTAB_MACHINE_CPUS: "8", VIXTAB_CPU_SAMPLE_MS: "30", VIXTAB_HEAVY_SLOT: undefined, VIXTAB_HEAVY_CPUS: undefined };
@@ -178,12 +179,25 @@ describe("what is measured of real runs", () => {
   for (const d of [dir, machine]) mkdirSync(d);
   if (Bun.spawnSync(["git", "init", "-q"], { cwd: dir }).exitCode !== 0) throw new Error("git init");
   const c = loadConfig(dir);
+  /** What `p` gives. When it never ends, the test fails soon, and not at its limit. */
+  const ended = <T>(what: string, p: Promise<T>, by?: By): Promise<T> => {
+    let over = false;
+    p.then(() => (over = true), () => (over = true));
+    return Promise.race([p, until(what, () => over, by).then(() => p)]);
+  };
+  /** takeHeavySlot, waited for like that. With an onWait it is the test that keeps it waiting, and ends that: then each round is a sign that it gets on. */
+  const slot = (c: Config, o: Parameters<typeof takeHeavySlot>[1]) => {
+    let why = "", rounds = 0;
+    const onWait = (reason: string) => ((why = reason), rounds++, o.onWait?.(reason));
+    return ended(`a slot for ${o.note}`, takeHeavySlot(c, { ...o, onWait }), { say: () => why && `it is told: ${why}`, moved: o.onWait && (() => `${rounds}`) });
+  };
   /** A process that holds `mb` until its stdin closes. */
   const holder = (mb: number) => Bun.spawn([process.execPath, "-e", `const b = Buffer.alloc(${mb} * 1048576, 1); console.log("up"); process.stdin.on("end", () => process.exit(b[0] - 1)).resume();`], { stdin: "pipe", stdout: "pipe" });
-  const up = async (p: ReturnType<typeof holder>) => void (await p.stdout.getReader().read());
+  const up = async (p: ReturnType<typeof holder>) => void (await ended("the program holds its memory", p.stdout.getReader().read()));
+  const ends = (p: ReturnType<typeof holder>) => (p.stdin.end(), ended("the program ends with its stdin", p.exited));
 
   test("a run's commands are counted together, now and at their peak; the next run of the same thing is expected to take that, at most its cap", async () => {
-    const release = await takeHeavySlot(c, { capMB: 900, note: "a thing 1", what: "thing", boundMB: 900 });
+    const release = await slot(c, { capMB: 900, note: "a thing 1", what: "thing", boundMB: 900 });
     const a = holder(60), b = holder(60);
     release.count(a.pid);
     release.count(b.pid);
@@ -192,28 +206,27 @@ describe("what is measured of real runs", () => {
     expect(mb).toBeGreaterThan(120);
     expect(heavySlotLines()[1]).toMatch(/, holds \d+M of 900M expected/);
     if (process.platform !== "win32") await Bun.sleep(1500); // there it is looked at every second
-    for (const p of [a, b]) p.stdin.end();
-    await Promise.all([a.exited, b.exited]);
+    await Promise.all([a, b].map(ends));
     release(true);
     const [line] = readSlotLines(machine);
     expect(line).toMatchObject({ what: "thing", ok: true, project: native(c.repo) });
     expect(line.needMB).toBeUndefined(); // never measured before: its cap was not expected to be reached
     expect(line.peakMB).toBeGreaterThanOrEqual(120);
 
-    const again = await takeHeavySlot(c, { capMB: 900, note: "a thing 2", what: "thing" });
+    const again = await slot(c, { capMB: 900, note: "a thing 2", what: "thing" });
     expect(owner().peaksMB).toEqual([line.peakMB!]);
     again();
     expect(readSlotLines(machine)[1]).toMatchObject({ ok: false, needMB: line.peakMB }); // not said to be green
-    const capped = await takeHeavySlot(c, { capMB: 900, note: "a thing 3", what: "thing", boundMB: 100 });
+    const capped = await slot(c, { capMB: 900, note: "a thing 3", what: "thing", boundMB: 100 });
     expect(owner().peaksMB).toEqual([100]);
     capped();
-    const other = await takeHeavySlot(c, { capMB: 900, note: "another", what: "other", boundMB: 300 });
+    const other = await slot(c, { capMB: 900, note: "another", what: "other", boundMB: 300 });
     expect(owner().peaksMB).toEqual([300]); // never measured: its cap
     other();
-    const unknown = await takeHeavySlot(c, { capMB: 900, note: "another", what: "other" });
+    const unknown = await slot(c, { capMB: 900, note: "another", what: "other" });
     expect(owner().peaksMB).toBeUndefined(); // nothing is enforced: nobody knows
     unknown();
-  }, 60_000);
+  }, LIMIT);
   /** The log of the machine's earlier runs of `what`, in MB, "8000 3/300": 3 of its 300 files; ! = red, stopped or gave way. A minute each, the last one over now. */
   const earlier = (what: string, runs: string[], more: object = {}) =>
     writeFileSync(heavyTimelineFile(machine), runs.map((r, i) => {
@@ -222,7 +235,7 @@ describe("what is measured of real runs", () => {
     }).join(""));
   /** What a run of `what` with an enforced cap of 24 GB may take, MB: by the earlier ones, else the cap. */
   const expected = async (what: string, boundMB: number | null = 24 * G, size?: { files: number; of: number }) => {
-    const release = await takeHeavySlot(c, { capMB: 6 * G, note: what, what, size, boundMB }), { peaksMB } = owner();
+    const release = await slot(c, { capMB: 6 * G, note: what, what, size, boundMB }), { peaksMB } = owner();
     release();
     return peaksMB;
   };
@@ -237,7 +250,7 @@ describe("what is measured of real runs", () => {
     // However many red ones came since: the green ones of before still count, as many as there are turns.
     earlier("w", ["7000", ...Array(EARLIER).fill("3000"), ...Array(40).fill("85!")]);
     expect(await expected("w")).toEqual(Array(EARLIER).fill(3000));
-  }, 60_000);
+  }, LIMIT);
 
   test("a run of a few files, the others green already, says nothing of a whole one, and a whole one nothing of it once enough have run", async () => {
     const size = (files: number, of = 300) => expected("s", 24 * G, { files, of }), few = Array(25).fill("300 1/300");
@@ -257,7 +270,7 @@ describe("what is measured of real runs", () => {
     earlier("s", ["9000 100/300", ...Array(EARLIER).fill("3000 100/300"), ...Array(EARLIER).fill("8000 300/300")]);
     expect(await size(40)).toEqual(Array(EARLIER).fill(3000));
     expect(await size(101)).toEqual(Array(EARLIER).fill(8000));
-  }, 60_000);
+  }, LIMIT);
 
   /** A project whose limits are closed whatever is free, set by nobody: only what is measured can let a run in. */
   const measuredOnly = { ...c, heavy: { ...c.heavy, slots: 3, headroomMB: 9e9, maxCommit: 1, set: { commit: false, ram: false } } };
@@ -269,15 +282,15 @@ describe("what is measured of real runs", () => {
     platform.freeRamMB = () => 45 * G;
     platform.commitMB = () => null;
     try {
-      const release = await takeHeavySlot(measuredOnly, { capMB: 500, note: "small", what: "small", boundMB: 500, expectMs: MIN, pollMs: 50, onWait: (r) => { throw new Error(`it waits: ${r}`); } });
+      const release = await slot(measuredOnly, { capMB: 500, note: "small", what: "small", boundMB: 500, expectMs: MIN, pollMs: 50, onWait: (r) => { throw new Error(`it waits: ${r}`); } });
       // Beside it the miss is kept free: the next one waits.
-      const said = await takeHeavySlot(measuredOnly, { capMB: 500, note: "small", what: "small", boundMB: 500, expectMs: MIN, pollMs: 50, onWait: (r) => { throw new Error(r); } }).then(() => "started", (e) => e.message);
+      const said = await slot(measuredOnly, { capMB: 500, note: "small", what: "small", boundMB: 500, expectMs: MIN, pollMs: 50, onWait: (r) => { throw new Error(r); } }).then(() => "started", (e) => e.message);
       release();
       expect(said).toMatch(/runs that go past it 68G/);
     } finally {
       Object.assign(platform, { freeRamMB: free, commitMB: commit });
     }
-  }, 60_000);
+  }, LIMIT);
 
   test("a waiting run says what it needs by now: when others show that it takes more than there is, a small one behind it goes on", async () => {
     earlier("large", ["10240"]);
@@ -289,7 +302,7 @@ describe("what is measured of real runs", () => {
     Object.assign(platform, { freeRamMB: () => 12 * G, commitMB: () => null });
     Date.now = () => now() + off;
     const run = (what: string, slots: number, onWait: (r: string) => void) =>
-      takeHeavySlot({ ...measuredOnly, heavy: { ...measuredOnly.heavy, slots } }, { capMB: 24 * G, note: what, what, pollMs: 50, onWait }).then((r) => (r(), "started"), (e) => e.message);
+      slot({ ...measuredOnly, heavy: { ...measuredOnly.heavy, slots } }, { capMB: 24 * G, note: what, what, pollMs: 50, onWait }).then((r) => (r(), "started"), (e) => e.message);
     const hold = machineLocks().tryTake("heavy-1", "cap=1 in elsewhere: it")!;
     try {
       const large = run("large", 1, () => {
@@ -316,7 +329,7 @@ describe("what is measured of real runs", () => {
       Object.assign(platform, { freeRamMB, commitMB });
     }
     expect(behind).toBe("");
-  }, 60_000);
+  }, LIMIT);
 
   test("a slot kept for other work: its owner says what that may take, and what ran before has a line and a measure of its own", async () => {
     earlier("s", ["8000 300/300", "700 3/300"]);
@@ -325,10 +338,9 @@ describe("what is measured of real runs", () => {
       release.count(p.pid);
       await up(p);
       if (process.platform !== "win32") await Bun.sleep(1500); // there it is looked at every second
-      p.stdin.end();
-      await p.exited;
+      await ends(p);
     };
-    const release = await takeHeavySlot(c, { capMB: 1, note: "s", ...work(300) }), { pid, meter } = owner();
+    const release = await slot(c, { capMB: 1, note: "s", ...work(300) }), { pid, meter } = owner();
     expect(owner().peaksMB).toEqual([8000]);
     release.next(work(3)); // nothing has run yet: it was never held for the whole
     expect(owner()).toMatchObject({ pid, meter, peaksMB: [8000, 700] });
@@ -344,7 +356,7 @@ describe("what is measured of real runs", () => {
     expect([whole, few, none].map((l) => [l.what, l.files, l.ok, l.needMB])).toEqual([["s", 300, true, 8000], ["s", 3, false, 8000], ["t", undefined, true, undefined]]);
     expect([whole.peakMB! > 300, few.peakMB! < whole.peakMB! - 200, none.peakMB, more]).toEqual([true, true, undefined, []]);
     expect(machineLocks().owner("heavy-1")).toBeNull();
-  }, 60_000);
+  }, LIMIT);
 
   test("what the runs took since the sample does not count as free: the memory is read again inside the gate", async () => {
     earlier("x", ["10"]);
@@ -354,7 +366,7 @@ describe("what is measured of real runs", () => {
     platform.commitMB = () => null;
     const gate = await machineLocks().take("heavy-gate", Infinity, "the test");
     try {
-      const said = takeHeavySlot(closed, { capMB: 40 * G, note: "large", pollMs: 50, onWait: (r) => { throw new Error(r); } }).then((r) => (r(), "started"), (e) => e.message);
+      const said = slot(closed, { capMB: 40 * G, note: "large", pollMs: 50, onWait: (r) => { throw new Error(r); } }).then((r) => (r(), "started"), (e) => e.message);
       await until("it has looked", () => asked > 0);
       await Bun.sleep(300); // it stands at the gate
       mb = 5 * G;
@@ -364,25 +376,25 @@ describe("what is measured of real runs", () => {
       gate();
       Object.assign(platform, { freeRamMB: free, commitMB: commit });
     }
-  }, 60_000);
+  }, LIMIT);
 
   test("no look at the others is written while a run that is measured cannot be read: what it holds would count as theirs", async () => {
     const file = join(machine, "memory.jsonl"), metered = platform.metered, some = { ...c, heavy: { ...c.heavy, slots: 3 } };
     rmSync(file, { force: true });
-    const a = await takeHeavySlot(some, { capMB: 1, note: "a" });
+    const a = await slot(some, { capMB: 1, note: "a" });
     rmSync(file, { force: true });
     try {
       platform.metered = (runs) => runs.map(() => null);
-      (await takeHeavySlot(some, { capMB: 1, note: "b" }))();
+      (await slot(some, { capMB: 1, note: "b" }))();
       expect(readOthers(machine)).toEqual([]);
       platform.metered = metered;
-      (await takeHeavySlot(some, { capMB: 1, note: "b" }))();
+      (await slot(some, { capMB: 1, note: "b" }))();
       expect(readOthers(machine).length).toBe(1);
     } finally {
       platform.metered = metered;
       a();
     }
-  }, 60_000);
+  }, LIMIT);
 
   test("measuring that fails neither keeps a run from starting nor ends it", async () => {
     earlier("x", ["10"]);
@@ -390,46 +402,71 @@ describe("what is measured of real runs", () => {
     const some = { ...c, heavy: { ...c.heavy, slots: 3 } }, names = ["memoryUse", "metered", "memoryMeter"] as const, was = Object.fromEntries(names.map((k) => [k, platform[k]])), fails = () => { throw new Error("cannot be read"); };
     try {
       for (const k of ["memoryUse", "metered"] as const) platform[k] = fails;
-      const a = await takeHeavySlot(some, { capMB: 1, note: "a" }), b = await takeHeavySlot(some, { capMB: 1, note: "b" }); // b looks at what a holds
+      const a = await slot(some, { capMB: 1, note: "a" }), b = await slot(some, { capMB: 1, note: "b" }); // b looks at what a holds
       if (process.platform !== "win32") await Bun.sleep(1200); // its timer looks every second
       platform.memoryMeter = fails;
-      const d = await takeHeavySlot(some, { capMB: 1, note: "d" });
+      const d = await slot(some, { capMB: 1, note: "d" });
       for (const r of [a, b, d]) r(true);
       expect(mostHeld("ram")).toBe("");
       expect(readSlotLines(machine).slice(-3).map((l) => l.note)).toEqual(["a", "b", "d"]);
     } finally {
       Object.assign(platform, was);
     }
-  }, 60_000);
+  }, LIMIT);
+
+  test("a slot that cannot be written ends the measuring that was begun for it, and holds up nobody", async () => {
+    // Its own limits, which no machine is over: this is not about the gate.
+    const meter = platform.memoryMeter, open = { ...c, heavy: { ...c.heavy, headroomMB: 0, maxCpu: 10, maxCommit: 10, set: { commit: true, ram: true } } };
+    let ended = 0;
+    platform.memoryMeter = () => ({ add() {}, end: () => (ended++, null) });
+    lockHooks.write = (file) => {
+      if (/heavy-\d+\.lock/.test(file)) throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+    };
+    try {
+      await expect(slot(open, { capMB: 1, note: "a" })).rejects.toThrow(/^the lock heavy-1 cannot be taken in .*: ENOSPC/);
+      expect(ended).toBe(1);
+    } finally {
+      delete lockHooks.write;
+      platform.memoryMeter = meter;
+    }
+    (await slot(open, { capMB: 1, note: "a" }))();
+  }, LIMIT);
 
   test.skipIf(process.platform !== "win32")("a run is known by its name in every logon session", async () => {
-    const release = await takeHeavySlot(c, { capMB: 1, note: "a" });
+    const release = await slot(c, { capMB: 1, note: "a" });
     expect(owner().meter).toMatch(/^Global\\/);
     expect(platform.metered([{ name: owner().meter, pid: owner().pid }])[0]).not.toBeNull();
     release();
-  });
+  }, LIMIT);
 
-  test("vixtab heavy says whether its command was green", () => {
+  test("vixtab heavy says whether its command was green", async () => {
     rmSync(heavyTimelineFile(machine), { force: true });
-    const heavy = (code: number) => Bun.spawnSync([process.execPath, join(import.meta.dir, "..", "src", "cli.ts"), "heavy", "--", process.execPath, "-e", `process.exit(${code})`], { cwd: dir, env: { ...process.env, VIXTAB_HEAVY_POLL_MS: "100" } }).exitCode;
-    expect([heavy(3), heavy(0)]).toEqual([3, 0]);
+    const heavy = async (code: number) => {
+      const p = Bun.spawn([process.execPath, join(import.meta.dir, "..", "src", "cli.ts"), "heavy", "--", process.execPath, "-e", `process.exit(${code})`], { cwd: dir, env: { ...process.env, VIXTAB_HEAVY_POLL_MS: "100" }, stdio: ["ignore", "ignore", "ignore"] });
+      try {
+        return await ended("vixtab heavy ends", p.exited);
+      } finally {
+        p.kill();
+      }
+    };
+    expect([await heavy(3), await heavy(0)]).toEqual([3, 0]);
     expect(readSlotLines(machine).map((l) => l.ok)).toEqual([false, true]);
-  }, 60_000);
+  }, LIMIT);
 
   test("a verification's work is measured by its step: other work takes another slot; what was cut short or red is not said to be green", async () => {
     rmSync(heavyTimelineFile(machine), { force: true });
-    const v = new YieldingSlot(c, { capMB: 1, note: "verify main", waited: () => false }), claim = { cpus: 1 }, types = { what: "verify types x1" }, unit = (files: number) => ({ what: "verify unit x4", size: { files, of: 9 } });
-    await v.take(claim); // the setup
-    const had = await v.take(claim, types);
+    const v = new YieldingSlot(c, { capMB: 1, note: "verify main", waited: () => false }), take = (claim: CpuClaim, work?: SlotWork) => ended("a slot for the verification", v.take(claim, work)), claim = { cpus: 1 }, types = { what: "verify types x1" }, unit = (files: number) => ({ what: "verify unit x4", size: { files, of: 9 } });
+    await take(claim); // the setup
+    const had = await take(claim, types);
     v.red();
-    const next = await v.take(claim, unit(9));
+    const next = await take(claim, unit(9));
     expect(next).not.toBe(had);
-    expect(await v.take(claim, unit(5))).toBe(next); // more of the same
+    expect(await take(claim, unit(5))).toBe(next); // more of the same
     v.release(); // somebody needs it
-    await v.take(claim, unit(5));
+    await take(claim, unit(5));
     v.release(true);
     expect(readSlotLines(machine).map((l) => [l.what, l.files, l.ok])).toEqual([["verify main", undefined, true], ["verify types x1", undefined, false], ["verify unit x4", 9, false], ["verify unit x4", 5, true]]);
-  }, 60_000);
+  }, LIMIT);
   const lockFile = () => JSON.parse(readFileSync(join(machine, "heavy-1.lock", "owner.json"), "utf8"));
   const owner = (): { peaksMB?: number[]; meter: string; pid: number } => lockFile();
 
@@ -440,7 +477,7 @@ describe("what is measured of real runs", () => {
     writeFileSync(join(machine, "memory.jsonl"), Array.from({ length: 40 }, (_, i) => JSON.stringify({ at: at - (40 - i) * MIN / 2, commit: i === 30 ? 9e9 : 0, ram: i === 30 ? 9e9 : 0 })).join("\n") + "\n");
     const said: string[][] = [[], []], stop = new Error("enough");
     let over = false;
-    const wait = (i: number) => takeHeavySlot(measuredOnly, { capMB: 10, note: `big ${i}`, what: "big", pollMs: 50, onWait: (r) => { said[i].push(r); if (over) throw stop; } }).then(() => null, (e) => e);
+    const wait = (i: number) => slot(measuredOnly, { capMB: 10, note: `big ${i}`, what: "big", pollMs: 50, onWait: (r) => { said[i].push(r); if (over) throw stop; } }).then(() => null, (e) => e);
     const first = wait(0);
     await until("the first waits", () => said[0].length > 0);
     const second = wait(1);
@@ -448,18 +485,18 @@ describe("what is measured of real runs", () => {
     const shown = heavySlotLines();
     over = true;
     expect(await Promise.all([first, second])).toEqual([stop, stop]);
-    expect(said[0][0]).toMatch(/^RAM \d+G short: \d+G of RAM free; expected: this run 10M, the runs that go on 0M more, other programs \d+G.* — .+ holds most: \d+[GM] in \d+ process(es)?$/);
+    expect(said[0][0]).toMatch(/^RAM [\d.]+[GM] short: [\d.]+[GM] of RAM free; expected: this run 10M, the runs that go on 0M more, other programs [\d.]+[GM].* — .+ holds most: [\d.]+[GM] in \d+ process(es)?$/);
     expect(said[1][0]).toMatch(/^memory is short, for .*: big 0 too: it is first in line and says how much$/);
-    expect(shown.find((l) => l.startsWith("    "))).toMatch(/RAM \d+G short: .* holds most: /);
+    expect(shown.find((l) => l.startsWith("    "))).toMatch(/RAM [\d.]+[GM] short: .* holds most: /);
     expect(shown.filter((l) => /short:/.test(l)).length).toBe(1);
     expect(shown.at(-1)).toBe("    memory is short, for waiting 1 too");
-  }, 60_000);
+  }, LIMIT);
 
   test("who holds most: the programs by name, all processes of one together", () => {
     const all = platform.memoryUse(), me = all.find((p) => p.pid === process.pid)!;
     expect(me.ramMB).toBeGreaterThan(1);
     if (process.platform === "win32") expect(me.commitMB).toBeGreaterThan(1);
-    expect(mostHeld("ram")).toMatch(/^ — .+ holds most: \d+[GM] in \d+ process(es)?$/);
+    expect(mostHeld("ram")).toMatch(/^ — .+ holds most: [\d.]+[GM] in \d+ process(es)?$/);
     expect(mostHeld(null)).toBe("");
   });
 

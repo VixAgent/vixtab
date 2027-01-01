@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { keepWatching } from "../src/commands/watch.ts";
 import { overLimit, parseTime, parseUsage } from "../src/core/usage.ts";
+import { printed } from "./printed.ts";
 import { LIMIT } from "./wait.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
@@ -77,13 +78,13 @@ describe("usage", () => {
     const s = sandbox();
     const none = s.vt(["usage", "--json"]);
     expect(none.code).toBe(3);
-    expect(JSON.parse(none.out).error).toContain("no claude.ai login");
+    expect(printed(none).error).toContain("no claude.ai login");
     writeFileSync(join(s.claude, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "x", expiresAt: Date.now() - 60_000, subscriptionType: "max", rateLimitTier: "default_claude_max_20x" } }));
     writeFileSync(join(s.claude, ".claude.json"), JSON.stringify({ oauthAccount: { emailAddress: "someone@example.com" } }));
     const expired = s.vt(["usage", "--json"]);
     expect(expired.code).toBe(3);
-    expect(JSON.parse(expired.out)).toMatchObject({ limit: 96 });
-    expect(JSON.parse(expired.out).error).toContain("expired");
+    expect(printed(expired)).toMatchObject({ limit: 96 });
+    expect(printed(expired).error).toContain("expired");
     const cache = join(s.root, "cache", "usage.json");
     expect(existsSync(cache)).toBe(true);
     expect(JSON.parse(readFileSync(cache, "utf8"))).toMatchObject({ account: "someone@example.com" });
@@ -103,8 +104,8 @@ describe("usage", () => {
     writeFileSync(join(s.root, "cache", "usage.json"), JSON.stringify(last(5)));
     const r = s.vt(["usage", "--json"]);
     expect(r.code).toBe(0);
-    expect(JSON.parse(r.out)).toMatchObject({ over: ["session"], limit: 96 });
-    expect(JSON.parse(r.out).stale).toContain("expired");
+    expect(printed(r)).toMatchObject({ over: ["session"], limit: 96 });
+    expect(printed(r).stale).toContain("expired");
     // Too old to stand in: unknown.
     writeFileSync(join(s.root, "cache", "usage.json"), JSON.stringify(last(20)));
     expect(s.vt(["usage", "--json"]).code).toBe(3);
@@ -120,7 +121,7 @@ describe("usage", () => {
     const w = Bun.spawn(["bun", CLI, "watch", "usage"], { env: s.env, stdout: "pipe", stderr: "pipe" });
     const r = s.vt(["usage", "--json"]);
     expect([r.code, r.err]).toEqual([3, ""]);
-    expect(JSON.parse(r.out).error).toContain("expired"); // why the usage is unknown, not why the file could not be written
+    expect(printed(r).error).toContain("expired"); // why the usage is unknown, not why the file could not be written
     const said = new TextDecoder().decode((await w.stderr.getReader().read()).value);
     expect(said).toMatch(/watch usage: failed 1 of 10 times in a row: the access token .* expired/);
     expect(w.exitCode).toBeNull(); // still watching

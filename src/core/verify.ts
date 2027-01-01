@@ -31,8 +31,9 @@ import { join, posix } from "node:path";
 import { type Config, type TestStep } from "./config.ts";
 import { emitEvent, readEvents } from "./events.ts";
 import { fmtDuration } from "./format.ts";
+import { type Lack, NoRoomError, RoomWatch, enoughText, goesOn, hadEnough, inRow, lackLine, lackOf, mayHave, noRoomText, ownLack, readTook, triesNow, writesTo } from "./room.ts";
 import { gateRunEnded, prepareGateWorktree } from "./gatewt.ts";
-import { type CpuClaim, type SlotWork, YieldingSlot, heavyPollMs } from "./heavy.ts";
+import { type CpuClaim, type SlotWork, YieldingSlot, heavyPollMs, othersOn } from "./heavy.ts";
 import { slotMarker } from "./heavyenv.ts";
 import type { LongRun } from "./longrun.ts";
 import { fetchMain, locksOf, mainAt, mainSeen } from "./maingit.ts";
@@ -47,7 +48,7 @@ import { git, gitOk, refOk } from "./run.ts";
 import { fullSelection } from "./select.ts";
 import { type CachedTestsResult, Planner, StepRuns, basedOn, dealParts, hiddenBy, neededHere, redBelow, runCachedTests, sameRed, servedBy, splitChoice, splitCpus, stepClaim, stepRunsFile } from "./testcache.ts";
 import { lacksOf } from "./ticketwt.ts";
-import { fmtLimit, nowIso } from "./util.ts";
+import { fmtLimit, nowIso, sleep } from "./util.ts";
 import {
   type AskedRun, type LearnedDep, type RedTest, VERIFY_LOCK, type VerifyState, askedOf, closeRed, entryOf, passedOn, questionOf, ranBefore, readUnits, readVerify, redText, saidLast, seenIn, seenLast, speaksOf, unitId, updateLearned, updateVerify, verifyWorktreeOf,
   waitedOf, waitsOn,
@@ -206,7 +207,7 @@ class Round {
     const c = this.c, limit = fmtLimit(c.merge.testTimeoutSec), main = this.asked();
     if (main && main !== this.sha) await this.answerOn(main); // one about this commit is answered between 2 pieces of its suite
     this.lent = true;
-    const { setup } = await prepareGateWorktree(c, sha, { timeoutSec: c.merge.testTimeoutSec, by: "verify", dir: this.G, what: "verification worktree", env: this.own });
+    const { setup } = await prepareGateWorktree(c, sha, { timeoutSec: c.merge.testTimeoutSec, by: "verify", dir: this.G, what: "verification worktree", env: this.own, main: true });
     this.at = setup?.timedOut || setup?.code ? "" : sha; // nothing runs there before a setup has worked
     this.redHere.clear();
     if (setup?.timedOut) return `the setup timed out after ${limit}`;
@@ -307,12 +308,13 @@ class Round {
     }, heavyPollMs());
     try {
       const r = await runCachedTests(c, this.G, {
-        steps, units, everyUnit: true, noCache: true, knownRed: false, below, like, uncovered: false, phase: "verify", timeoutSec: c.merge.testTimeoutSec, signal: ac.signal,
+        steps, units, everyUnit: true, noCache: true, knownRed: false, main: true, below, like, uncovered: false, phase: "verify", timeoutSec: c.merge.testTimeoutSec, signal: ac.signal,
         baseEnv: { ...testEnv(this.G, { phase: "pre", base: this.at, timeoutSec: c.merge.testTimeoutSec, selection: c.merge.select ? fullSelection("the verification of main") : null }), ...this.own },
         slot: async () => ({ marker: had && slotMarker(had.slot), release: () => {}, ...(had ? { cpus: { cpus: had.cpus, declared: had.declared, used: had.used } } : {}) }),
         box: (cmd) => testBox(c, cmd),
         progress: { step: () => {}, done: (n) => this.total && this.p.tick(Math.min(this.total, this.done + n)) },
       });
+      if (r.noRoom) throw new NoRoomError(r.noRoom.room, r.noRoom.what, r.code);
       return then(r, Date.now() - t0, ac.signal.aborted && !r.timedOut);
     } finally {
       clearInterval(watch);
@@ -372,8 +374,12 @@ class Round {
   /** The runs that were asked for when this round began. */
   private took = new Set<string>();
 
-  async verify(): Promise<void> {
-    const { c, sha } = this, before = readVerify(c), limit = c.merge.testTimeoutSec ? c.merge.testTimeoutSec * 1000 : Infinity;
+  /**
+   * Throws (NoRoomError) when it met a full drive: nothing is said of the commit then, and it is verified again once there is room (verifyMain). Not when it had room enough, or may have had, and met one the
+   * time before too (was): it could end so each time, with a heavy run of somebody else beside it or not.
+   */
+  async verify(was: Lack | null = null): Promise<void> {
+    const { c, sha } = this, before = readVerify(c), limit = c.merge.testTimeoutSec ? c.merge.testTimeoutSec * 1000 : Infinity, took = readTook(c), room = new RoomWatch(writesTo(c, this.G, this.own), { took, batch: true, main: true, others: othersOn });
     console.log(`== Verifying ${c.branch} ${short(sha)}: ${git(c.repo, "log", "-1", "--format=%s", sha).out.trim().slice(0, 90)}`);
     this.slot.rest = before.verified?.ms ?? limit;
     [this.known, this.good, this.base] = [before.red, readUnits(c), before.verified?.sha ?? null];
@@ -387,6 +393,7 @@ class Round {
     try {
       if ((await this.anythingLeft()) || this.runsAsked(false).length || hid.length) {
         await this.slot.take();
+        room.begins();
         this.enter("setup");
         let bad = (await this.checkout(sha)) ?? (await this.suite(limit));
         if (bad) return void (await cannot(bad));
@@ -445,7 +452,15 @@ class Round {
         console.log(`RED: ${redText(r)}${r.learned?.length ? ` — learned: ${r.learned.join(", ")}` : ""}`);
       }
       console.log(red.length ? `${c.branch} ${short(sha)} is red: ${red.length} test file${red.length === 1 ? "" : "s"}.` : `${c.branch} ${short(sha)} is verified (${fmtDuration(this.ranMs)} of tests).`);
+    } catch (e) {
+      const full = e === OLD ? null : room.failed(e, "The verification did not finish"), r = full?.room;
+      if (!full || !r) throw e;
+      if (mayHave(r, took, inRow(r, was))) r.next = true;
+      if (!(hadEnough(r, took) || (r.next && !r.git)) || (!r.doubt && !was)) throw full;
+      // main is not red by that: nothing is listed.
+      await cannot(`${noRoomText(r)}${full.what && ` — ${full.what}`}${r.doubt ? "" : `; ${enoughText(r, took)}`}${r.beside ? `; a heavy run of somebody else was beside it on ${r.drive}` : ""}`);
     } finally {
+      room.end();
       this.slot.release(green);
       gateRunEnded(c, this.G);
     }
@@ -1101,24 +1116,44 @@ async function dropUnwaited(c: Config, sha: string): Promise<void> {
 export async function verifyMain(c: Config, o: { waited: () => boolean; again?: boolean; run?: LongRun }): Promise<void> {
   const p = progress(c, { kind: "verify", label: c.branch, id: null, worktree: null, note: "vixtab verify", intervalSec: 0 });
   try {
-    for (let first = true, without = Number(o.run?.left ?? 0), next: Round | null = null; ; first = false) {
-      fetchMain(c); // a remote that cannot be reached: main as the last merge pushed it
-      const sha = mainAt(c);
-      await dropUnwaited(c, sha);
-      const s = readVerify(c);
-      if (!askedOf(s, sha).length && !waitsOn(s, sha) && ((s.verified?.sha === sha && !s.error) || (!(first && o.again) && (s.judged === sha || s.error?.sha === sha)))) return;
-      const why = o.run?.due(true);
-      if (why && (await o.run!.passOn(why, without))) return;
-      const { vars } = await privateEnv(c, { ticket: "verify", n: VERIFY_NUMBER, W: verifyWorktreeOf(c) });
-      const round: Round = next?.sha === sha ? next : new Round(c, sha, p, vars, o.waited, o.run, without);
-      without = 0;
+    let lack: Lack | null = null, waited = false;
+    for (let first = true, without = Number(o.run?.left ?? 0), next = null as Round | null; ; ) {
+      const on = lack && triesNow(lack);
+      if (lack && !on && !o.run?.due(true)) {
+        waited = true;
+        await sleep(Math.min(1000, heavyPollMs()));
+        continue;
+      }
+      if (on && waited) console.log(`${on}.`);
+      waited = false;
+      let round: Round | undefined;
       try {
-        await round.verify();
+        fetchMain(c); // a remote that cannot be reached: main as the last merge pushed it
+        const sha = mainAt(c);
+        await dropUnwaited(c, sha);
+        const s = readVerify(c);
+        if (!askedOf(s, sha).length && !waitsOn(s, sha) && ((s.verified?.sha === sha && !s.error) || (!(first && o.again) && (s.judged === sha || s.error?.sha === sha)))) return;
+        const why = o.run?.due(true);
+        if (why && (await o.run!.passOn(why, without))) return;
+        const { vars } = await privateEnv(c, { ticket: "verify", n: VERIFY_NUMBER, W: verifyWorktreeOf(c) });
+        round = next?.sha === sha ? next : new Round(c, sha, p, vars, o.waited, o.run, without);
+        without = 0;
+        await round.verify(lack);
+        lack = null;
       } catch (e) {
-        if (e !== OLD) throw e;
+        const full = e instanceof NoRoomError ? e : ownLack(e, c.home);
+        if (full) {
+          lack = lackOf(full, lack, [], readTook(c));
+          console.log(`${full.message}. ${goesOn(lack) ? "Once more" : `It waits for room: ${lackLine(lack)}`}.`);
+          p.phase("wait-room", { detail: lackLine(lack), quiet: true });
+          next = null;
+          continue; // as if it had not begun: also when somebody asked for it once more (again)
+        }
+        if (e !== OLD || !round) throw e;
         without = round.without;
       }
       next = round.next; // it goes on from what it has said already
+      first = false;
     }
   } finally {
     p.end();

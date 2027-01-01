@@ -1,14 +1,15 @@
 // vixtab setup — install the CLI to ~/.vixtab/bin, put it on PATH, apply the skills scope (every project by default, or only the
 // repositories you orchestrate), optionally install the extension.
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, futimesSync, mkdirSync, openSync, readdirSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { type Options, has, parseArgs, str } from "../core/args.ts";
 import { LEGACY_EXTENSION_ID } from "../core/bridge.ts";
 import { which } from "../core/program.ts";
 import { run, runInherit } from "../core/run.ts";
 import { isCompiled, selfArgv } from "../core/self.ts";
 import { applyScope, currentScope, parseScope } from "../core/skills.ts";
-import { HOME, IS_WIN, fail, native, pathKey, tidy } from "../core/util.ts";
+import { sweepTemps } from "../core/locks.ts";
+import { HOME, IS_WIN, VixError, fail, native, pathKey, replaceFile, tidy } from "../core/util.ts";
 import { platform } from "../platform/index.ts";
 
 export const BIN_DIR = join(HOME, ".vixtab", "bin");
@@ -26,28 +27,72 @@ Without --bin/--path/--extension: all of --bin --path, and the skills for the sc
   --extension      install the VS Code extension from a .vsix with \`code --install-extension\` (and remove ${LEGACY_EXTENSION_ID},
                    its ID up to 0.6.0)`;
 
+/** Programs that made way for a newer one. */
+const olds = (dir: string) => (existsSync(dir) ? readdirSync(dir) : []).filter((f) => f.startsWith("vixtab.old-")).map((f) => join(dir, f));
+const why = (e: unknown) => (e instanceof Error ? e.message : String(e));
+/**
+ * Put a program in its place. `write` makes it beside the one that is there, which stays until the new one is complete on the drive: a full
+ * drive or a kill in the middle leaves a program that works. One that runs cannot be overwritten on Windows, but it can be renamed: it steps
+ * aside there for the moment of 2 renames, and gets its name back when the new one cannot take it. A kill in that moment leaves only that one, so
+ * those that stepped aside go once the new one is in its place.
+ */
+export function putProgram(target: string, write: (file: string) => void): void {
+  const dir = dirname(target), tmp = `${target}.${process.pid}.tmp`, aside = join(dir, `vixtab.old-${Date.now()}${platform.exeSuffix}`);
+  let moved = false;
+  try {
+    write(tmp);
+    if (!IS_WIN) chmodSync(tmp, 0o755);
+    const fd = openSync(tmp, "r+");
+    try {
+      futimesSync(fd, new Date(), new Date()); // a copy has the time of its source on Windows: another setup would take it for what a killed one left
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    if (IS_WIN)
+      try {
+        replaceFile(target, aside);
+        moved = true;
+      } catch (e: any) {
+        if (e?.code !== "ENOENT") throw e; // there is none, or another setup has just moved it
+      }
+    try {
+      replaceFile(tmp, target);
+    } catch (e) {
+      try {
+        if (moved && !existsSync(target)) replaceFile(aside, target);
+      } catch (back) {
+        throw new Error(`${why(e)}; the one that was there cannot take its name again: ${why(back)}`, { cause: e });
+      }
+      throw e;
+    }
+  } catch (e) {
+    tidy(tmp);
+    const left = existsSync(target) ? "; the one that is there stays" : olds(dir).length ? `; there is none now. The last one is ${native(moved ? aside : olds(dir).sort().at(-1)!)}: rename it to ${basename(target)}, or run setup again` : "";
+    throw new VixError(`cannot write ${native(target)}: ${why(e)}${left}`, 1, { cause: e });
+  }
+}
+
 export function installBin(): string {
   mkdirSync(BIN_DIR, { recursive: true });
+  const said = putBin();
+  // The new one is in its place. One that still runs (a background `vixtab wait` of a running orchestration) cannot be deleted on Windows:
+  // the next upgrade removes it.
+  for (const f of olds(BIN_DIR)) tidy(f);
+  sweepTemps(BIN_DIR);
+  return said;
+}
+function putBin(): string {
   const target = join(BIN_DIR, `vixtab${platform.exeSuffix}`);
-  // Earlier copies renamed by previous upgrades; one that still runs (a background `vixtab wait` of a running orchestration)
-  // cannot be deleted on Windows: skip it, the next upgrade removes it.
-  for (const f of readdirSync(BIN_DIR)) {
-    if (!f.startsWith("vixtab.old-")) continue;
-    tidy(join(BIN_DIR, f));
-  }
   if (!isCompiled()) {
     // Development checkout: a shim that runs the sources with Bun (works in bash and Git Bash).
     const [bun, ...cli] = selfArgv();
     const shim = join(BIN_DIR, "vixtab");
-    writeFileSync(shim, `#!/usr/bin/env bash\nexec "${bun.replace(/\\/g, "/")}" ${cli.map((x) => `"${x}"`).join(" ")} "$@"\n`);
-    chmodSync(shim, 0o755);
+    putProgram(shim, (file) => writeFileSync(file, `#!/usr/bin/env bash\nexec "${bun.replace(/\\/g, "/")}" ${cli.map((x) => `"${x}"`).join(" ")} "$@"\n`));
     return `installed a development shim ${native(shim)} → ${cli.at(-1)}`;
   }
   if (pathKey(process.execPath) === pathKey(target)) return `${native(target)} is this program`;
-  // A running .exe cannot be overwritten on Windows, but it can be renamed.
-  if (existsSync(target)) renameSync(target, join(BIN_DIR, `vixtab.old-${Date.now()}${platform.exeSuffix}`));
-  copyFileSync(process.execPath, target);
-  if (!IS_WIN) chmodSync(target, 0o755);
+  putProgram(target, (file) => copyFileSync(process.execPath, file));
   return `installed ${native(target)}`;
 }
 

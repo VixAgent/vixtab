@@ -41,9 +41,11 @@ worktree git riêng; các phiếu xong được kiểm thử chung 1 lần rồi
 - **Phiên bàn giao phiếu rồi kết thúc.** `vixtab ticket hand-over <mã phiếu>` cần Answer đã ghi và worktree sạch. Lệnh chạy kiểm
   thử nhanh, ghi lại commit rồi trả về ngay: `T-012 is handed over (4f1c9a2b77), NOT on main yet`. Kiểm thử nhanh chỉ gồm các
   tệp test mà thay đổi của phiếu chạm tới qua import hoặc qua phụ thuộc đã ghi nhận; bước không có `files` (ví dụ kiểm tra kiểu)
-  chạy cùng khi lượt gần nhất của nó không lâu hơn các tệp đó. Khi phiếu đã lên `main`, VixTab tự đánh dấu ✅ DONE và xoá
-  worktree, không cần `ticket done`. `vixtab ticket merge <mã phiếu>` làm như vậy và chờ kết quả: mã thoát 0 nghĩa là phiếu đã
-  lên `main`. Bảng phiếu đời cũ nằm trên `main` chỉ dùng được `ticket merge`.
+  chạy cùng khi các tệp đó cần nó (`after`), hoặc khi thời gian của nó không dài hơn các tệp đó. Thời gian này lấy theo lượt gần
+  nhất trong chính worktree của phiếu; bước chưa từng xanh ở đó thì lấy số dài nhất trong các lượt gần đây và lượt gần nhất ở 1
+  worktree mới. Kiểm thử nhanh chạy trong worktree của phiếu, nên những gì được dựng chiếm dung lượng đĩa ở đó, tính cho từng phiếu
+  bàn giao cùng lúc. Khi phiếu đã lên `main`, VixTab tự đánh dấu ✅ DONE và xoá worktree, không cần `ticket done`. `vixtab ticket
+  merge <mã phiếu>` làm như vậy và chờ kết quả: mã thoát 0 nghĩa là phiếu đã lên `main`. Bảng phiếu đời cũ nằm trên `main` chỉ dùng được `ticket merge`.
 - **Mỗi lô phiếu kiểm thử 1 lần.** Mỗi dự án có 1 tiến trình nền là **chương trình gộp** (merge worker), do lệnh bàn giao khởi
   chạy và tự kết thúc khi hết việc. Chương trình này đặt mọi phiếu đã bàn giao lên `main` mới nhất theo thứ tự đến, chạy phần
   kiểm thử cần chạy, đẩy tất cả trong 1 lần. Phiếu bàn giao trong lúc đang kiểm thử vào lô kế tiếp: 5 phiếu xong trong 1 lượt chạy
@@ -191,7 +193,8 @@ worktree git riêng; các phiếu xong được kiểm thử chung 1 lần rồi
   phải chờ, lệnh in 1 dòng nêu lý do (hết ô, RAM, CPU); phiếu bàn giao trong lúc lô còn chờ ô được đi cùng lô. Kiểm thử chạy ở mức
   ưu tiên CPU thấp, mặc định không giới hạn bộ nhớ (cổng kiểm thử đã đạt trước đây không được đỏ vì giới hạn mới); `"merge": {
   "mem": "8G" }` đặt giới hạn theo cơ chế của `heavy.cap`. Lượt kiểm thử chạm trần này rồi kết thúc mà không có báo cáo thì không
-  tính là test đỏ: phiếu được trả lại với lý do `out-of-memory`. `--no-heavy`, `"merge": { "heavy": false }` hoặc
+  tính là test đỏ: phiếu được trả lại với lý do `out-of-memory`. Lượt gặp ổ đĩa đầy cũng không tính là đỏ, các phiếu giữ nguyên chỗ
+  (xem mục **Chỗ trống trên ổ đĩa**). `--no-heavy`, `"merge": { "heavy": false }` hoặc
   `VIXTAB_MERGE_HEAVY=0` cho chạy ngay. Dự án khai `heavy.cpus` thì lượt kiểm thử nhận số CPU được cấp qua biến
   `VIXTAB_HEAVY_CPUS`. Không bọc `ticket merge` trong `vixtab heavy`; `vixtab heavy` hay merge chạy bên trong 1 lượt đang giữ ô
   (biến `VIXTAB_HEAVY_SLOT` ghi tên ô) không lấy thêm ô thứ 2 và giữ nguyên `VIXTAB_HEAVY_CPUS` của lượt đó.
@@ -462,6 +465,27 @@ worktree git riêng; các phiếu xong được kiểm thử chung 1 lần rồi
   nhận 1 bản chép đầy đủ (đo được 606 MB mỗi worktree, so với khoảng 11 MB khi liên kết cứng), kèm cách sửa (ví dụ
   `[install.cache] dir = "E:/cache/bun"` trong `~/.bunfig.toml`). Dự án Rust được nhắc dùng chung `CARGO_TARGET_DIR` hoặc
   sccache thay cho 1 thư mục `target/` riêng ở mỗi worktree. VixTab chỉ phát hiện và hướng dẫn, không tự đổi cài đặt máy.
+- **Chỗ trống trên ổ đĩa.** Thư mục build làm đầy ổ: mỗi worktree của phiếu có 1 bộ riêng, bộ của `wt-merge` được giữ lại để lô sau
+  chạy nhanh và không ai dọn. Dòng `room` của `vixtab status` và `vixtab doctor` nêu dung lượng trống của từng ổ mà dự án ghi vào,
+  dung lượng đã mất đi trong lô gần nhất và các thư mục build lớn nhất; dòng này thành cảnh báo khi chỗ trống ít hơn dung lượng đã mất
+  trong lô gần nhất, hoặc khi chương trình gộp đang chờ chỗ trống.
+  **Ổ đầy không phải là test đỏ:** lượt kết thúc đỏ vì gặp ổ đầy được báo `Tests did not finish: no room on D: (312M free)`. Lượt đó
+  không ghi gì là đạt hay đỏ, không tìm phiếu gây lỗi, không tính `main` là đỏ. Các phiếu giữ nguyên chỗ; chương trình gộp chờ, báo ở
+  `status`, `gate status`, `vixtab wait` (`no-room …`), sự kiện `no-room`, thông báo trong VS Code, rồi tự chạy tiếp khi ổ có đủ chỗ.
+  Phiếu tự nó làm đầy ổ dù lúc bắt đầu còn đủ chỗ thì không giữ chân phiếu khác: các phiếu của lô được kiểm thử riêng từng phiếu, sau các phiếu
+  khác; phiếu làm đầy ổ khi chạy 1 mình được trả lại với lý do `no-room`. Nếu lúc đó có lượt nặng của nơi khác chạy cạnh trên cùng ổ thì phiếu
+  được thử thêm 1 lần trước khi trả lại. Khi chưa có số đo của lô nào, các phiếu vẫn được kiểm thử riêng sau 2 lần đầy ổ liên tiếp, nhưng chưa phiếu nào
+  bị trả lại: có 1 phiếu qua được thì mới biết 1 lô cần bao nhiêu chỗ; không phiếu nào qua được thì tất cả chờ gấp đôi chỗ trống.
+  Cách nhận biết gồm 2 điều kiện cùng lúc: đầu ra có lỗi của hệ điều hành (`ENOSPC`, trên Windows là lỗi 112 và 39; kể cả cách ghi của git,
+  SQLite, trình liên kết của Microsoft), và số đo cho thấy ổ thiếu chỗ trong lúc chạy. Khi chỉ có 1 trong 2 điều kiện thì không kết luận được:
+  lượt có phiếu vẫn tính là đỏ, còn lượt chạy trên `main` không được tính là câu trả lời, nên không bỏ qua lỗi cho phiếu nào và không ghi `main` là đỏ. Lượt kiểm chứng `main` gặp ổ đầy
+  thì chờ chỗ trống rồi chạy lại. Khi git hoặc chính chương trình gộp bị từ chối ghi tệp, chương trình gộp tự thử lại sau 1 giây, các lần sau
+  cách nhau xa dần; worktree của phiếu mà git phải dừng giữa chừng được đưa về đúng nhánh, đúng nội dung cũ khi ổ có chỗ. Tệp mà phiên của phiếu
+  đã sửa trong lúc đó được giữ nguyên: phiếu được trả lại, thông báo nêu tên tệp. Khi đó phiếu đã lên `main` được đánh dấu xong, phiếu bị trả lại
+  được ghi đúng trạng thái trên bảng phiếu.
+  Cách lấy lại chỗ: `vixtab worktree prune --build` (xem trước bằng `--dry-run`); khai `after` để `wt-merge` chỉ dựng phần cần dùng; tuỳ
+  chọn của chính công cụ build, ví dụ `CARGO_INCREMENTAL=0`. Thư mục build đặt ngoài worktree và phần bên trong `wt-merge` do dự án tự
+  dọn bằng lệnh của công cụ build. VixTab không tự xoá 1 phần thư mục build, vì không biết công cụ build còn cần phần nào.
 - **Chạy trên Linux và Windows.** Một mã nguồn chung, phần riêng của từng hệ điều hành nằm trong 2 tệp nhỏ. Phát hành dạng một
   chương trình chứa sẵn runtime: máy người dùng không cần Bun, Node hay Python.
 
@@ -517,7 +541,7 @@ thì thêm `-- <lệnh kiểm thử>`): `ticket merge` (bàn giao cho chương t
 `--full`), rồi `ticket done`. `--push-branch` chỉ push nhánh của phiếu lên remote, không merge vào main, rồi đánh dấu xong.
 Kiểm thử đỏ: vẫn push nhánh để người xem, main và phiếu giữ nguyên (mã thoát 3); kiểm thử quá thời hạn cũng tính là đỏ
 (`tests-failed`, `"timed_out": true`, thông báo bắt đầu bằng `Tests timed out`, mã thoát 3), kiểm thử hết bộ nhớ dưới trần `merge.mem` cũng vậy (`"out_of_memory": true`,
-`Tests did not finish: out of memory`). Xung đột rebase: worktree giữ
+`Tests did not finish: out of memory`). Với `--push-branch`, kiểm thử gặp ổ đĩa đầy cũng vậy (`"no_room": true`). Xung đột rebase: worktree giữ
 nguyên giữa chừng rebase để 1 phiên khác gỡ (mã thoát 4). `--json` in `{ result: merged | pushed | tests-failed | conflict,
 id, branch, commits: [{ sha, title, files, added, deleted }] }`; khi merge, SHA là SHA trên main.
 

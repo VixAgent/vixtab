@@ -7,6 +7,7 @@ import { projectEnv } from "./dotenv.ts";
 import { bashStart, gitStart, know } from "./gitstart.ts";
 import { SLOT_ENV, counted } from "./heavyenv.ts";
 import { spawnOwn, spawnOwnSync, spawnTheirs, which } from "./program.ts";
+import { type NoRoom, type RoomRun, RoomWatch } from "./room.ts";
 import { IS_WIN, VixError, norm } from "./util.ts";
 
 /** How long the end of a run may take once it is over or is to stop: for what is left of its output, for finding all that belongs to it. */
@@ -249,6 +250,8 @@ export function printTee(line: string): void {
  * the file count of a test step.
  * `more.filter`: both are piped and passed on through it (OutputFilter: bun test's output as under CLAUDECODE=1).
  * `more.meter`: counts the CPU time of the command and what it starts (platform.cpuMeter): cpuMs (null: not known).
+ * `more.room`: noRoom, the drive that a run which ended red by itself met full (room.ts). The words of the system are heard in what is piped anyway: elsewhere the command writes as it
+ * would without VixTab, and what is measured alone counts. A run on main is piped for them, and each one of a batch or a verification (RoomWatch.inBatch), whatever it is made for.
  * outOfMemory: what the box says of a run that ended red by itself. It may have gone on after that: a run that wrote its report did finish.
  * While teeOutput has a receiver (a batch's runs), both are piped and passed on the same way, and given to it too.
  */
@@ -260,16 +263,23 @@ export async function runBounded(
   timeoutMs: number,
   box: RunBox = {},
   onLine?: (line: string) => void,
-  more: { signal?: AbortSignal; prefix?: string; capture?: (line: string) => void; filter?: OutputFilter; meter?: (child: Bun.Subprocess) => () => number | null } = {},
-): Promise<{ code: number; timedOut: boolean; stopped: boolean; cpuMs: number | null; outOfMemory: string | null }> {
-  const tee = outputTee, group = !IS_WIN, cap = more.capture, flt = more.filter, pre = more.prefix !== undefined || !!cap || !!tee || !!flt, prefix = more.prefix ?? "";
+  more: { signal?: AbortSignal; prefix?: string; capture?: (line: string) => void; filter?: OutputFilter; meter?: (child: Bun.Subprocess) => () => number | null; room?: RoomRun } = {},
+): Promise<{ code: number; timedOut: boolean; stopped: boolean; cpuMs: number | null; outOfMemory: string | null; noRoom: NoRoom | null }> {
+  const tee = outputTee, group = !IS_WIN, flt = more.filter, pre = more.prefix !== undefined || !!more.capture || !!tee || !!flt || (!!more.room && (!!more.room.main || RoomWatch.inBatch())), prefix = more.prefix ?? "";
   const stdout = pre || onLine ? "pipe" : toStderr ? 2 : "inherit";
   const own: Start = { argv: box.argv ?? cmd, cwd, env: projectEnv(box.env ? { ...env, ...box.env } : env, cwd) };
   know(own.argv); // before the clock runs, and for the process that `via` starts
   const born = box.via?.(own) ?? own, made: Start = { ...born, ...bashStart(born.argv, born.env) };
   const begin = () => spawnTheirs(made.argv, { cwd: made.cwd, env: made.env, stdio: ["inherit", stdout, pre ? "pipe" : "inherit"], detached: group });
-  let p = begin();
-  while (box.again?.(p.pid)) p.kill(), (p = begin());
+  const room = more.room ? new RoomWatch(more.room.paths, more.room) : null, cap = room || more.capture ? (l: string) => (room?.line(l), more.capture?.(l)) : undefined;
+  let p: ReturnType<typeof begin>;
+  try {
+    p = begin();
+    while (box.again?.(p.pid)) p.kill(), (p = begin());
+  } catch (e) {
+    room?.end(); // it did not start
+    throw e;
+  }
   const outLine = cap ? (l: string) => (cap(l), onLine?.(l)) : onLine;
   const via = (out: NodeJS.WriteStream) => (tee ? { write: (x: string) => (tee(x), out.write(x)) } : out);
   const outW = via(toStderr ? process.stderr : process.stdout), errW = via(process.stderr);
@@ -287,7 +297,7 @@ export async function runBounded(
   const pipes = pre
     ? [prefixLines(p.stdout as ReadableStream<Uint8Array>, outW, prefix, outLine, keep(false)), prefixLines(p.stderr as ReadableStream<Uint8Array>, errW, prefix, cap, keep(true))]
     : onLine
-      ? [teeLines(p.stdout as ReadableStream<Uint8Array>, toStderr, onLine)]
+      ? [teeLines(p.stdout as ReadableStream<Uint8Array>, toStderr, outLine!)]
       : [];
   const count = counted.get(env[SLOT_ENV] ?? "");
   count?.(p.pid); // first: see memoryMeter
@@ -342,8 +352,9 @@ export async function runBounded(
       flt?.end(write);
     } catch {}
     if (said) write(said, true);
-    return { code, timedOut, stopped, cpuMs, outOfMemory: code && !stopping ? ((await box.outOfMemory?.()) ?? null) : null };
+    return { code, timedOut, stopped, cpuMs, outOfMemory: code && !stopping ? ((await box.outOfMemory?.()) ?? null) : null, noRoom: code && !stopping ? (room?.met() ?? null) : null };
   } finally {
+    room?.end();
     job?.end();
     if (ended) ended();
     if (timer) clearTimeout(timer);
@@ -476,7 +487,10 @@ export function fetching(start: (args: string[]) => RunResult, args: string[]): 
 }
 export const git = (cwd: string, ...args: string[]): RunResult => {
   const start = (xs: string[]) => run(["git", ...xs], cwd);
-  return args[0] === "fetch" ? fetching(start, args.slice(1)) : start(args);
+  if (args[0] === "fetch") return fetching(start, args.slice(1));
+  const r = start(args);
+  // A status keeps what it has learned of the files in git's index. On a full drive it dies of that, and says nothing of the files: so it is asked again to keep nothing.
+  return r.code && args[0] === "status" ? start(["--no-optional-locks", ...args]) : r;
 };
 /** git whose output is bytes, not text; `input` is its stdin. */
 export function gitBytes(cwd: string, args: string[], input?: Uint8Array) {

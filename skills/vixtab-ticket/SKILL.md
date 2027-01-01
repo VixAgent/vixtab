@@ -35,7 +35,10 @@ Ticket and instructions: $ARGUMENTS (or the message you received). `vt` = `~/.vi
      tickets it was tested with), fix, commit. `conflict`: in the worktree `git fetch -q && git rebase <remote>/<branch>`, resolve,
      `git add <files>`, `GIT_EDITOR=true git rebase --continue`. `timeout`: find what hangs (an open handle, a server, a
      transaction), do not just retry. `out-of-memory`: the tests came up against their memory cap (the message names it and what raises
-     it) and left no report: maybe no red test, read the log. Take less memory, or ask whether the cap may go up. "It needs something that git ignores" ⇒ the test passes only with a file
+     it) and left no report: maybe no red test, read the log. Take less memory, or ask whether the cap may go up. "no room on <drive>" at a hand-over ⇒ a drive is full, and nothing is wrong with your
+     ticket: change nothing, `vt ticket ask` for room, and hand over again once there is some. `no-room`: your ticket, tested alone, took all the room
+     of a drive that had enough (the message says how much): look for what writes without end or keeps its files, let it take less, or ask for room. "<drive> may have been full" in the reason: look for the system's error for a full drive in the log. There ⇒ your ticket may be fine:
+     ask for room and hand over again. "It needs something that git ignores" ⇒ the test passes only with a file
      that is in your worktree and not in git: commit it, make the project's `setup` create it, or ask. "main was red in <step or file>
      at <commit>", or "<file> gave no result of its own on main" ⇒ your own run has to be green all the same. Your ticket mends that
      step: mend what it names in this ticket too ("which hid <test>": red before, unseen). Nothing of it is your ticket's: change

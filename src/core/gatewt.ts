@@ -23,6 +23,7 @@ import { deleteTree, stayedWarning } from "./rmtree.ts";
 import { unlockHalfMade } from "./gitleft.ts";
 import { commandKey, git, gitDirs, gitOk, runBounded, shellCommand, treeOf } from "./run.ts";
 import { forgetRan } from "./ran.ts";
+import { NoRoomError, readTook, writesTo } from "./room.ts";
 import { changedFiles, isWorktree } from "./ticketwt.ts";
 import { IS_WIN, VixError, native, nowIso, writeAtomic } from "./util.ts";
 
@@ -160,17 +161,22 @@ const others = (G: string) => gitOk(G, "ls-files", "--others", "--directory", "-
 
 /**
  * The project's setup in G, on what the last green one left whole, or from nothing: when none is recorded, when it is known to work only so (GateState.anew),
- * and once more when it is red on that, or green and leaves out what the last one had made (it skips its work when a kept folder is there).
+ * and once more when it is red on that, or green and leaves out what the last one had made (it skips its work when a kept folder is there). One that met a full drive
+ * says nothing (NoRoomError): what the last one had made stays. main: see the top of room.ts.
  */
-async function runSetup(c: Config, G: string, tree: string, o: { timeoutSec: number; toStderr?: boolean; env?: Record<string, string | undefined> }): Promise<{ ms: number; code: number; timedOut: boolean; fresh: boolean; last: string[] }> {
+async function runSetup(c: Config, G: string, tree: string, o: { timeoutSec: number; main?: boolean; toStderr?: boolean; env?: Record<string, string | undefined> }): Promise<{ ms: number; code: number; timedOut: boolean; fresh: boolean; last: string[] }> {
   const { setup: was, anew: known, ...rest } = readState(G), anew = known?.command === commandKey(c.setup) ? known : undefined, state = { ...rest, ...(anew ? { anew } : {}) }, t0 = Date.now(), left = () => was?.made?.find((p) => !existsSync(join(G, p)));
   let had: string[] = [];
   const run = async (whole: boolean) => {
     if (!whole) await clean(G, []);
     had = others(G);
     writeState(G, state); // not green until it has ended
-    const out: string[] = [];
-    const r = await runBounded(shellCommand(c.setup), G, { ...process.env, ...o.env, VIXTAB_WORKTREE: G }, !!o.toStderr, o.timeoutSec * 1000, {}, undefined, { capture: (l) => void (out.push(l), out.splice(0, out.length - 20)) });
+    const out: string[] = [], env = { ...process.env, ...o.env, VIXTAB_WORKTREE: G };
+    const r = await runBounded(shellCommand(c.setup), G, env, !!o.toStderr, o.timeoutSec * 1000, {}, undefined, { capture: (l) => void (out.push(l), out.splice(0, out.length - 20)), room: { paths: writesTo(c, G, env), took: readTook(c), main: o.main } });
+    if (r.noRoom) {
+      if (whole && was) writeState(G, { ...state, setup: { ...was, tree: "" } }); // it is due, and goes on from there
+      throw new NoRoomError(r.noRoom, c.setup, r.code, "The setup did not finish");
+    }
     return { code: r.code, timedOut: r.timedOut, last: out };
   };
   const green = (x: { code: number; timedOut: boolean }) => x.code === 0 && !x.timedOut;
@@ -210,7 +216,7 @@ export type GatePrep = { dir: string; sha: string; created: boolean; setup: { ms
 export async function prepareGateWorktree(
   c: Config,
   sha: string,
-  o: { timeoutSec: number; by: string; toStderr?: boolean; progress?: Progress; env?: Record<string, string | undefined>; dir?: string; what?: string; setup?: boolean | "always" },
+  o: { timeoutSec: number; by: string; main?: boolean; toStderr?: boolean; progress?: Progress; env?: Record<string, string | undefined>; dir?: string; what?: string; setup?: boolean | "always" },
 ): Promise<GatePrep> {
   const G = o.dir ?? gateWorktreeOf(c), what = o.what ?? "gate worktree";
   let created = false;

@@ -8,7 +8,7 @@ import { loadConfig, parseTests, type TestStep } from "../src/core/config.ts";
 import { runUnits } from "../src/core/mainline.ts";
 import { type RedTest, updateVerify } from "../src/core/verifystate.ts";
 import { Planner, StepRuns, TestStore, batches, cachePreview, explainTests, failFastOrder, failRate, hiddenBy, junitPassed, neededHere, quickUnits, redBelow, runCachedTests, sameRed, scanSource, stepBlocks, unitKey } from "../src/core/testcache.ts";
-import { forgetRan } from "../src/core/ran.ts";
+import { forgetRan, ranEnds, ranStarts } from "../src/core/ran.ts";
 import { VixError } from "../src/core/util.ts";
 import { TESTER, gitWith } from "./git.ts";
 import { test } from "./quiet.ts";
@@ -759,7 +759,7 @@ describe("what a step builds on", () => {
     const change = (text: string) => writeFileSync(join(W, "test/a.test.ts"), text), all = ["gen", "build", "lint", "test/a.test.ts test/b.test.ts"];
     expect([await ran(r.dir), await ran(W)]).toEqual([all, []]);
     change("// 2\n");
-    expect(quickUnits(new Planner(c, W), c.tests!.steps, ["test/a.test.ts"])).toEqual({ units: [{ step: "gen", unit: "" }, { step: "build", unit: "" }, { step: "use", unit: "test/a.test.ts" }], rest: 0 });
+    expect(quickUnits(new Planner(c, W), c.tests!.steps, ["test/a.test.ts"])).toEqual({ units: [{ step: "gen", unit: "" }, { step: "build", unit: "" }, { step: "use", unit: "test/a.test.ts" }], rest: 0, long: [] });
     expect(cachePreview(new Planner(c, W), c.tests!.steps)).toMatchObject({ line: "gen to run (build needs what it makes), build to run (use needs what it makes), lint already green, use 1/2 files to run (1 already green on identical inputs)", toRun: 3 });
     expect(await ran(W)).toEqual(["gen", "build", "test/a.test.ts"]);
     change("// 3\n");
@@ -771,6 +771,36 @@ describe("what a step builds on", () => {
     expect([needed(W), needed(W, "build")]).toEqual([[], [["build", "merge.final needs what it makes"], ["gen", "build needs what it makes"]]]);
     expect(await ran(W, { noCache: true })).toEqual(all);
     expect(needed(W, "lint", "build")).toEqual([]);
+  }, LIMIT);
+
+  test("a step without files joins the quick tests when what was measured says that it is short in this worktree: its time here, else the longest that is known", async () => {
+    // How long each run took, oldest first; the tied file takes 60 s. "warm": where every step has run before; "here": the ticket's own worktree.
+    const S = 1000, times: Record<string, { warm?: number[]; here?: number[] }> = {
+      types: { warm: [10, 11, 10] },
+      builds: { warm: [46, 1711, 59, 46] },
+      "built-once": { warm: [1711, ...Array(11).fill(46)] }, // its cold run is not among the recent ones any more
+      "short-here": { warm: [1711, 46], here: [40] },
+      "long-here": { warm: [46, 46], here: [1164] },
+      unknown: {},
+      needed: { warm: [1711, 46] },
+    };
+    const names = Object.keys(times), steps = [...names.map((name) => ({ name, run: `bun step.mjs ${name} 0`, inputs: ["src.txt"], after: [] })), unitStep({ inputs: [], after: ["needed"] })];
+    const r = repo({ "step.mjs": STEP, "src.txt": "1\n", "test/a.test.ts": "// a\n" }, { tests: { steps } }), c = loadConfig(r.dir), W = `${r.dir}-other`;
+    git(r.dir, "worktree", "add", "-q", "--detach", W);
+    const took = (dir: string, step: string, sec: number) => {
+      const pl = new Planner(c, dir), u = pl.plan(c.tests!.steps.find((s) => s.name === step)!).units[0];
+      if (!u.unit) ranStarts(dir, step);
+      expect(pl.record(u, { at: new Date().toISOString(), ms: sec * S, worktree: dir, head: "", phase: "test", kind: "test" })).toBe(true);
+      ranEnds(dir);
+    };
+    const quick = () => quickUnits(new Planner(c, W), c.tests!.steps, ["test/a.test.ts"]);
+    for (const [name, t] of Object.entries(times)) for (const s of t.warm ?? []) took(r.dir, name, s);
+    took(r.dir, "unit", 60);
+    for (const [name, t] of Object.entries(times)) for (const s of t.here ?? []) took(W, name, s);
+    put(W, { "src.txt": "2\n", "test/a.test.ts": "// 2\n" });
+    expect(quick()).toEqual({ units: [...["types", "short-here", "needed"].map((step) => ({ step, unit: "" })), { step: "unit", unit: "test/a.test.ts" }], rest: 4, long: ["builds", "built-once", "long-here", "unknown"] });
+    // Nothing of its own to test: no step is left out for its time.
+    expect(quickUnits(new Planner(c, W), c.tests!.steps, [])).toEqual({ units: [], rest: 8, long: [] });
   }, LIMIT);
 });
 

@@ -1,5 +1,58 @@
 # Changelog
 
+## 1.1.1 — 2026-12-31
+
+- **A full drive is no red test.** A run that ends red and met one is `Tests did not finish: no room on D: (312M free)`: nothing of it is
+  recorded, green or red, no test is called flaky, no ticket is looked for, and `main` is not listed as red. The tickets of the batch keep
+  their places, and the merge worker goes on by itself once there is room. A ticket that fills the drive alone, though there was room enough,
+  comes back with the reason `no-room` and holds nobody up. Before, such a run sent tickets back that had done nothing, and
+  could let a ticket in untested when the drive was full for `main`'s run too. It is told by the system's own error together with what
+  was measured on the drives while the run went on, so a test that only prints those words stays red. Where only 1 of the 2 is there, a run on
+  `main` says nothing: it excuses no ticket, and nothing of it is listed. The verification of `main` waits for room too, and is made again
+  then ([room on the drives](README.md#room-on-the-drives)).
+- **The merge worker lives through a full drive.** When a file or a lock of its own cannot be written, it tries again by itself until there is room, where it ended before
+  and left what was handed over to nobody. A ticket's worktree in which git had to stop half way is put back as it was, where the ticket came back
+  before with "uncommitted changes" that nobody had made; what its session has changed there is kept, and named. What follows a push (the ticket's worktree, the board, `ticket done`) is done once
+  there is room, where the ticket came back though it was on `main`, and the board says then of a ticket that came back that it did.
+- **It is said where you look:** `status`, `gate status`, `ticket merge`, a new event `no-room` (`vixtab events`, `vixtab wait`,
+  `orchestrator run --events`) and a notification in VS Code. `ticket finish --push-branch` has `"no_room": true` and that reason too.
+- **The room left, before it comes to that.** `vixtab status` and `vixtab doctor` have a `room` line: what is free on the drives that the
+  project writes to, how much went during the last batch, and the largest build folders. It is a warning when less is free than that.
+- **`vixtab worktree prune --build` makes room on a full drive, too.** It kept every worktree there, as git could not say whether anything had changed.
+- **A full drive, a crash or a kill no longer cuts short what you wrote.** A ticket file with its Answer, the board's table, your settings
+  (`~/.vixtab/config.json`), the config that `board migrate` copies, a skill and git's own exclude file were emptied and then filled again: where that
+  stopped half way, the rest was gone, also an Answer that was not committed yet. Now the new text is complete on the drive before it takes the
+  place of the old one, and the command says which file could not be written and why. A command that changes a ticket and the table changes both and
+  commits them, or neither: before, a `ticket claim` whose commit failed gave the claim back and left "DOING" on the board. What a session has
+  written into its ticket before the new text takes its place is kept too, also when it did so while the command was running. A file that another
+  program keeps open on Windows is written in place, as before, with the whole new text beside it until that is done (`<file>.<pid>.new`): when a
+  command is killed in that moment, the board's commands say where it is. A settings file that is a symbolic link stays one, and its mode stays. A
+  `board migrate` or `init` that fails half way leaves no half board and no half config behind, and `init` in a board folder that lost its
+  `.git` keeps the table that is there.
+- **A lock taken on a full drive is not held for good.** Up to 1.1.0 it stayed behind without the name of its owner, and everybody
+  waited for it until the machine was restarted: the merge worker (`waiting for lock … (owner: pid ?)`), and each event for 30 s
+  before it was lost. Now such a lock is not taken, nothing of it stays, and the command ends with the system's reason. One that
+  an older version left is taken over by the next caller, 10 s after it was made and once no process has its file open for writing:
+  the operating system is asked (where it cannot say, on some network drives, the lock ends with a restart as before). A ticket
+  claim that cannot be written is given back too, and a takeover that fails leaves the claim with whoever had it.
+- **`vixtab setup` on a full drive leaves the program that is installed.** It moved it away first and then copied the new one: a part of a program was left.
+  The older ones (`vixtab.old-…`) go only once the new one is in its place, and when there is none any more, the error says where the last one is.
+- **Settings with a typing error in them are kept.** VixTab reads a `~/.vixtab/config.json` that is no JSON as if there were none, and the next setting that was
+  saved replaced the whole file. Now nothing is saved: the command names the file and what is wrong with it, and `vixtab doctor` has a warning.
+  One that another program has open for a moment is waited for. A byte order mark at the start, as editors and PowerShell on Windows write one, is
+  no error any more, here and in `vixtab.config.json`.
+- **A Claude CLI that ends early no longer ends VixTab's command on Windows.** VixTab types into the CLI when it makes a tab's session, and in one check of
+  `doctor`. When the CLI ended between 2 keys, which happens more on a busy machine, the command stopped with `Error: EPIPE: broken pipe, write`:
+  `doctor --json` printed no JSON, and `session open` and `remote open` opened no tab, even when the session was good. Now a good session is used, and
+  otherwise the error says that the CLI exited early, with its exit code and its screen, without waiting for it any longer.
+- **`vixtab doctor` always gets to its end.** A check that cannot be made is a line of its own (`WARN <name> check failed: <why>`), and the others follow.
+  With `--headless` it is a `FAIL`, as a runner goes by the exit code.
+- **Quick tests: a step that is short only where everything is built already stays out of a new worktree.** A step without
+  `files` joined the quick tests of `ticket hand-over` when its last run took no longer than the test files, also when that run
+  was in another worktree with a warm build folder; in the ticket's own one it then built from nothing. Now its time in this
+  worktree counts, and before it was green here the longest of its recent times and of its last run in a new worktree. A
+  step that the test files build on joins as before. The output says how many steps were left to the merge worker for their time.
+
 ## 1.1.0 — 2026-12-30
 
 The first published 1.x release: it includes everything of 1.0.0 to 1.0.3 below, which were never released on their own.

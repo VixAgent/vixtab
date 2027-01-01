@@ -527,6 +527,15 @@ export const windows: Platform = {
 
   startedAt,
 
+  // Opened without leave for others to write: Windows refuses that while anybody has it open for writing, on a share on any machine.
+  nobodyWrites(file) {
+    ffi();
+    const h = Number(k32.CreateFileW(ffiPtr(wide(toNamespacedPath(native(file)))), 0x80000000, 5, null, 3, 0x80, null)); // GENERIC_READ, FILE_SHARE_READ | _DELETE, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL
+    if (h === -1) return false;
+    k32.CloseHandle(h);
+    return true;
+  },
+
   startKey(pid) {
     return this.startedAt(pid);
   },

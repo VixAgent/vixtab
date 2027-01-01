@@ -8,6 +8,7 @@ import { ANSWER_PLACEHOLDER } from "../src/core/board.ts";
 import { bunCacheDir, packageCacheChecks, rustCheck, tomlStrings, volumeOf } from "../src/core/pkgcache.ts";
 import { norm } from "../src/core/util.ts";
 import { gitWith } from "./git.ts";
+import { printed } from "./printed.ts";
 import { LIMIT } from "./wait.ts";
 
 // ── Unit: TOML, volumes, the bun cache lookup, the checks ──────────────────────────────────────────────────────────────
@@ -240,7 +241,7 @@ describe("vixtab worktree list / prune", () => {
   }, LIMIT);
 
   test("doctor reports the leftovers in one line", () => {
-    const checks = JSON.parse(vt(P, "doctor", "--headless", "--json").out) as { status: string; name: string; detail: string; fix?: string }[];
+    const checks = printed(vt(P, "doctor", "--headless", "--json")) as { status: string; name: string; detail: string; fix?: string }[];
     const line = checks.find((x) => x.name === "worktrees" && x.detail.includes("ticket worktree(s)"))!;
     expect(line.status).toBe("WARN");
     expect(line.detail).toContain("7 ticket worktree(s)");

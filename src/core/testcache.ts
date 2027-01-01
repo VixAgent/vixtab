@@ -57,7 +57,8 @@ import {
 import { which } from "./program.ts";
 import { type RunBox, checkoutOf, commandKey, commandLine, gitBytes, gitDirs, gitOk, refAt, runBounded, shellCommand } from "./run.ts";
 import { fmtDuration } from "./format.ts";
-import { ranEnds, ranGreen, ranIn, ranNot, ranStarts } from "./ran.ts";
+import { ranEnds, ranGreen, ranIn, ranNot, ranStarts, tookHere, tookIn } from "./ran.ts";
+import { type NoRoom, noRoomText, readTook, writesTo } from "./room.ts";
 import { UnitLane, type UnitPaths, bunPathsFor, bunQuietFilter } from "./unitprogress.ts";
 import { IS_WIN, VixError, afterWork, fileHooks, fileKey, fmtMB, insist, isInside, norm, nowIso, samePath, tidy, writeAtomic } from "./util.ts";
 import { type Program, Toolchain, programsChanged, toolchainKey } from "./toolchain.ts";
@@ -507,9 +508,10 @@ const RED_BESIDE = "a run was red on the same inputs meanwhile", RED_SOMEWHERE =
  * What the last green run of a unit saw, to explain why it runs again (`files` only when the set is small), and the times of
  * its recent green runs (ms, oldest first, at most RECENT_KEEP; absent in records of an older vixtab). An observed one (okey:
  * its observed key) keeps its static pairs in `files` and in `obs` every path it used (a folder listed ends in "/"). `tools`: the
- * programs of its command (absent in records of an older vixtab).
+ * programs of its command (absent in records of an older vixtab). first: what a step without files took in its last run that was the first
+ * one in its worktree. Most runs are where everything is built already, so among the recent ones there may be none of these.
  */
-type LastGreen = { key: string; at: string; run: string; tools?: Program[]; platform: string; files?: Record<string, string>; recent?: number[]; okey?: string; obs?: string[] };
+type LastGreen = { key: string; at: string; run: string; tools?: Program[]; platform: string; files?: Record<string, string>; recent?: number[]; first?: number; okey?: string; obs?: string[] };
 /**
  * A unit whose own run, alone, exited 0 without a test of it in the report (it has none, or it ends the runner): on the same
  * key it is not run alone a 2nd time. hides: other files of a run it was in were missing from the report too and had tests
@@ -1326,7 +1328,8 @@ export class Planner {
     if (!last) return true;
     const files = u.files ? Object.fromEntries(u.files.map(([p, h]) => [p, h.slice(0, 12)])) : undefined;
     const recent = [...this.recentMs(u.step, u.unit), rec.ms].slice(-RECENT_KEEP);
-    this.store.putLast(u.step, u.unit, { key: u.key, at: rec.at, run: u.run, tools: u.tools, platform: PLATFORM, ...(files ? { files } : {}), recent });
+    const first = u.unit ? undefined : tookHere(this.W, u.step, rec.ms) ? rec.ms : this.store.getLast(u.step, u.unit)?.first;
+    this.store.putLast(u.step, u.unit, { key: u.key, at: rec.at, run: u.run, tools: u.tools, platform: PLATFORM, ...(files ? { files } : {}), recent, ...(first === undefined ? {} : { first }) });
     return true;
   }
   /**
@@ -1420,6 +1423,14 @@ export class Planner {
     if (Array.isArray(last.recent)) return last.recent.filter((x) => typeof x === "number" && x >= 0);
     const ms = this.lastMsOf(step, unit);
     return ms === null ? [] : [ms];
+  }
+  /**
+   * What a step without files may take in this worktree, by what was measured: its last time here. It never was green here: the longest of its recent
+   * times and of its last run in a new worktree, as what it builds is not here yet and the last run may have found it there. null: no time is known.
+   */
+  mayTakeHere(u: UnitPlan): number | null {
+    const known = [...this.recentMs(u.step, u.unit), this.store.getLast(u.step, u.unit)?.first].filter((x) => x !== undefined);
+    return tookIn(this.W, u.step) ?? (known.length ? Math.max(...known) : null);
   }
   /** How long units are expected to run, one after another: their lastMs; a unit never green counts as the mean of the others. null: none was. */
   expectedMs(units: UnitPlan[]): number | null {
@@ -2024,6 +2035,8 @@ export type CachedTestsOptions = {
   signal?: AbortSignal;
   /** false: a unit that fails as it fails on main makes the run red too (the verification of main itself). */
   knownRed?: boolean;
+  /** What is tested is a commit of main without any ticket: see the top of room.ts. */
+  main?: boolean;
   /** A merge: the tests known to be red on the commit of main that it is on. Failing the same way, they stop nothing; what is listed of another commit does. Absent: what is listed. */
   mainRed?: RedTest[];
   /** A step that these build on was red on this commit in an earlier run (redBelow). */
@@ -2101,6 +2114,8 @@ export type CachedTestsResult = {
   mute: { step: string; unit: string; below?: string }[];
   /** A run of it came up against its memory cap and wrote no report: which one, and what raises the cap. It says nothing about its units, which are missing in `units`, as after a time-out. */
   outOfMemory?: string;
+  /** A run of it met a full drive (room.ts), and what it ran: nothing began after that, and whatever was red may be so for want of room. It has no units, whatever its report says. */
+  noRoom?: { room: NoRoom; what: string };
 };
 
 /** The steps `vixtab test` runs: the configured ones, else the `test` string as one step keyed on the whole tree. */
@@ -2494,16 +2509,17 @@ export function cachePreview(pl: Planner, steps: TestStep[], noCache = false, fi
 
 /**
  * What to run of a change before it is handed over to be tested with others: the test files due that are tied to it (Planner.tied). A
- * step without files joins when one of them needs it (neededHere), or when it is due and last took no longer than they are expected to.
- * rest: how many other units are due, which the batch runs.
+ * step without files joins when one of them needs it (neededHere), or when it is due and takes no longer than they are expected to, also in this
+ * worktree (Planner.mayTakeHere). rest: how many other units are due, which the batch runs; long: the steps among them that are left out for their time.
  */
-export function quickUnits(pl: Planner, steps: TestStep[], changed: string[]): { units: { step: string; unit: string }[]; rest: number } {
+export function quickUnits(pl: Planner, steps: TestStep[], changed: string[]): { units: { step: string; unit: string }[]; rest: number; long: string[] } {
   const due = steps.map((step) => ({ step, units: pl.plan(step).units.filter((u) => !u.green) }));
   const files = due.flatMap((d) => (d.step.files ? pl.tied(d.units, changed) : [])), ms = pl.expectedMs(files) ?? 0, tied = new Set(files.map((u) => unitId(u.step, u.unit)));
-  const needed = neededHere(pl, steps, (u) => tied.has(unitId(u.step, u.unit))), quick = (u?: UnitPlan) => !!u && files.length > 0 && (pl.lastMs(u) ?? Infinity) <= ms;
+  const needed = neededHere(pl, steps, (u) => tied.has(unitId(u.step, u.unit))), quick = (u?: UnitPlan) => !!u && files.length > 0 && (pl.mayTakeHere(u) ?? Infinity) <= ms;
   const whole = due.filter((d) => !d.step.files && (needed.has(d.step.name) || quick(d.units[0])));
+  const long = files.length ? due.filter((d) => !d.step.files && d.units.length && !whole.includes(d)).map((d) => d.step.name) : [];
   const units = [...whole.map((d) => ({ step: d.step.name, unit: "" })), ...files.map((u) => ({ step: u.step, unit: u.unit }))];
-  return { units, rest: due.reduce((n, d) => n + (whole.includes(d) ? 0 : d.units.length), 0) - files.length };
+  return { units, rest: due.reduce((n, d) => n + (whole.includes(d) ? 0 : d.units.length), 0) - files.length, long };
 }
 
 /** The CPUs a step uses in `n` parts: n × cpusPerPart when its split gives it, else what its runs used (usedCpus); null: not known. */
@@ -2676,8 +2692,8 @@ function redHere(c: Config, W: string, pl: Planner, reds: RedHere[], after: () =
   return { lost: [...lost], noted };
 }
 
-/** A red run: its exit code, its failed test cases (none known: no report), whether it was the runner that failed (runnerError), whether it ran out of memory (then it stops no other one: each has a cap of its own). */
-type Red = { code: number; failures: TestFailure[]; broken: boolean; memory?: true };
+/** A red run: its exit code, its failed test cases (none known: no report), whether it was the runner that failed (runnerError), whether it ran out of memory (then it stops no other one: each has a cap of its own), or of room (what runs goes on: it may need none). */
+type Red = { code: number; failures: TestFailure[]; broken: boolean; memory?: true; room?: true };
 /**
  * A red run that is no test failure: the command could not start (exit 126, 127) or was killed or crashed (128 and more) with
  * no failed test in a report. A run that ends red without a report is none: bun writes no report when no file loads.
@@ -2702,7 +2718,7 @@ const cutBy = (code: number, count: number): Cut => (fromOutside(code) ? "outsid
  * `others` for a later red run of the same part (its files may run one per process): the first line said it.
  */
 function redLine(name: string, r: Red, others: { name: string; rest: number | null }[], stop: boolean): string {
-  const what = r.memory ? "out of memory" : `red — ${r.broken ? `exit ${r.code}, the runner failed, not a test` : r.failures.length ? failureList(r.failures) : `exit ${r.code}`}`;
+  const what = r.memory ? "out of memory" : r.room ? "a full drive" : `red — ${r.broken ? `exit ${r.code}, the runner failed, not a test` : r.failures.length ? failureList(r.failures) : `exit ${r.code}`}`;
   const run = others.map((x) => `${x.name}${x.rest ? ` (~${fmtDuration(x.rest)} left)` : ""}`).join(", ");
   return `${name}: ${what}${!run ? "" : stop ? `; stopping ${run}` : `; still running: ${run} — their green files are recorded, the run stays red`}`;
 }
@@ -2722,6 +2738,7 @@ function redLine(name: string, r: Red, others: { name: string; rest: number | nu
 export async function runCachedTests(c: Config, W: string, o: CachedTestsOptions = {}): Promise<CachedTestsResult> {
   const say = o.onLine ?? ((l: string) => console.log(l));
   const deadline = o.timeoutSec ? Date.now() + o.timeoutSec * 1000 : 0;
+  const took = readTook(c);
   const result: CachedTestsResult = { code: 0, timedOut: false, ran: 0, cached: 0, summary: [], steps: [], retried: [], retry: null, units: [], run: [], mute: [] };
   const phase = o.phase ?? process.env.VIXTAB_PHASE;
   const line = (l: string) => (say(l), result.summary.push(l));
@@ -2780,7 +2797,7 @@ export async function runCachedTests(c: Config, W: string, o: CachedTestsOptions
    * (Nameless). slow: of the failed ones, those that failed only by time limits, under load; twice: those that failed in the retry too; cut: those in a run that something else ended
    * (cutOff), and what: somebody else (fromOutside), one of its several files, nobody knows which, or the unit itself. began: when its commands started (ms).
    */
-  type Ran = { began: number; code: number; timedOut: boolean; stopped: boolean; outOfMemory?: string; passed: Map<string, number>; ms: number; cpuMs: number | null; retry?: RetryTiming; traces: Map<string, UnitTrace>; inRed: Set<string>; failed: Map<string, string[] | null>; known: Map<string, RedTest>; unproven: Set<string>; mute: Set<string>; again: Set<string>; nameless: Map<string, boolean>; slow: Set<string>; twice: Set<string>; cut: Map<string, Cut> };
+  type Ran = { began: number; code: number; timedOut: boolean; stopped: boolean; outOfMemory?: string; noRoom?: true; passed: Map<string, number>; ms: number; cpuMs: number | null; retry?: RetryTiming; traces: Map<string, UnitTrace>; inRed: Set<string>; failed: Map<string, string[] | null>; known: Map<string, RedTest>; unproven: Set<string>; mute: Set<string>; again: Set<string>; nameless: Map<string, boolean>; slow: Set<string>; twice: Set<string>; cut: Map<string, Cut> };
   /** One run of a step: its exit code, time, files, report and its failures (null: unreadable; undefined: without one), output watch, the files its output points into, load. */
   type Once = { code: number; ms: number; files: string[]; failures: TestFailure[] | null | undefined; xml: string | null | undefined; watch: OutputWatch | null; located: Located | null; load: Load };
   /** A red run (of the files `run`) whose timeouts run again: `files`, those with timeouts or all of the run (Verdict.all). */
@@ -2851,7 +2868,7 @@ export async function runCachedTests(c: Config, W: string, o: CachedTestsOptions
     // its files run alone, the retries) share that placement while it is young: its CPUs count once in the group's load.
     const place = partPlacer();
     const expected = (files: string[]) => pl.expectedMs(step.files ? todo.filter((u) => files.includes(u.unit)) : todo);
-    /** One run of the step with these files (tag: its report's name); null when it was stopped, hit the time limit or ended without a report after it came up against its memory cap: it says nothing. */
+    /** One run of the step with these files (tag: its report's name); null when it was stopped, hit the time limit, ended without a report after it came up against its memory cap or met a full drive: it says nothing. */
     const halt = (why: "stopped" | "timedOut") => {
       out[why] = true;
       return null;
@@ -2861,7 +2878,7 @@ export async function runCachedTests(c: Config, W: string, o: CachedTestsOptions
      * that bun prints every file's path, its output passed on as bun would have printed it (bunQuietFilter over `paths`).
      */
     const once = async (files: string[], tag: string, see?: { line: (l: string) => void; paths: UnitPaths }, trace?: string): Promise<Once | null> => {
-      if (g.signal?.aborted) return halt("stopped");
+      if (g.signal?.aborted || result.noRoom) return halt("stopped");
       const left = deadline ? deadline - Date.now() : 0;
       if (deadline && left <= 0) return halt("timedOut");
       const report = hasReport ? `${gi().dir}/test-report-${fileKey(step.name)}${it.part ? `-p${it.part.split("/")[0]}` : ""}-${tag}.xml` : "";
@@ -2889,12 +2906,22 @@ export async function runCachedTests(c: Config, W: string, o: CachedTestsOptions
         capture: watch || see ? (l) => (watch?.push(l), located?.push(l), see?.line(l)) : undefined,
         filter: bun ? bunQuietFilter(see!.paths) : undefined,
         meter: (child) => host.cpuMeter(child),
+        room: { paths: writesTo(c, W, env), took, main: o.main },
       });
       const ms = Date.now() - b0, cpuAvg = cpuAvgSince(clock, box.group);
       out.ms += ms;
       out.cpuMs = out.cpuMs === null || r.cpuMs === null ? null : out.cpuMs + r.cpuMs;
       if (r.stopped) return halt("stopped");
       if (r.timedOut) return halt("timedOut");
+      const of = `${name}${files.length ? ` (${files.slice(0, 5).join(", ")}${files.length > 5 ? `, +${files.length - 5} more` : ""})` : ""}`;
+      if (r.noRoom) {
+        out.code ||= r.code;
+        [out.noRoom, result.died] = [true, true];
+        result.noRoom ??= { room: r.noRoom, what: of };
+        line(`tests: did not finish: ${noRoomText(r.noRoom)} — ${of}`);
+        g.onRed?.({ code: r.code, failures: [], broken: false, room: true });
+        return null;
+      }
       let xml: string | null | undefined;
       if (report) {
         xml = null;
@@ -2903,7 +2930,7 @@ export async function runCachedTests(c: Config, W: string, o: CachedTestsOptions
         } catch {} // no report: nothing can be told about the failures, and each unit gets an equal share of the time
       }
       if (r.outOfMemory) {
-        const said = `${name}${files.length ? ` (${files.slice(0, 5).join(", ")}${files.length > 5 ? `, +${files.length - 5} more` : ""})` : ""} ${r.outOfMemory}`;
+        const said = `${of} ${r.outOfMemory}`;
         // A refused allocation need not be the end: with its report written to the end the run has said what is red, and that counts.
         if (xml && writtenOut(xml)) line(`tests: ran to its end, but ${said}`);
         else {
@@ -3080,7 +3107,7 @@ export async function runCachedTests(c: Config, W: string, o: CachedTestsOptions
         } finally {
           o.progress?.retry?.({ name, start: false, files: 0, expectedMs: null });
         }
-        if (out.stopped || out.outOfMemory) return null; // stopped by a red sibling, or without memory (said already): no verdict
+        if (out.stopped || out.outOfMemory || out.noRoom) return null; // stopped by a red sibling, or without memory or room (said already): no verdict
         const failedAgain = (f: TestFailure) => out.timedOut || (code !== 0 && (!again || again.some((a) => a.unit === f.unit && a.test === f.test)));
         for (const x of cases) recs.push(retryRecord(x.f, x.load, step.name, phase, failedAgain(x.f) ? "failed" : "passed"));
         if (out.timedOut) return null;
@@ -3285,8 +3312,8 @@ export async function runCachedTests(c: Config, W: string, o: CachedTestsOptions
     record(it, r);
     finish(it, r, red);
   };
-  /** The end of a step: its step run (not when stopped, out of time or out of memory) and its done line. */
-  const finish = (it: Item, r: Pick<Ran, "code" | "timedOut" | "stopped" | "outOfMemory" | "ms" | "cpuMs"> & { parts?: number }, red?: string) => {
+  /** The end of a step: its step run (not when stopped, out of time, memory or room) and its done line. */
+  const finish = (it: Item, r: Pick<Ran, "code" | "timedOut" | "stopped" | "outOfMemory" | "noRoom" | "ms" | "cpuMs"> & { parts?: number }, red?: string) => {
     const { step } = it;
     if (r.stopped) {
       line(`${step.name}: stopped${red ? ` — ${red} failed` : ""}`);
@@ -3294,7 +3321,7 @@ export async function runCachedTests(c: Config, W: string, o: CachedTestsOptions
     }
     if (r.timedOut) return done(it, "fail", TESTS_TIMEOUT_EXIT);
     const used = r.cpuMs && r.ms ? { cpus: Number((r.cpuMs / r.ms).toFixed(2)), ...(r.parts ? { parts: r.parts } : {}) } : {};
-    if (!o.units && !r.outOfMemory) runs.add(step.name, { at: nowIso(), ms: r.ms, ok: r.code === 0, ...used });
+    if (!o.units && !r.outOfMemory && !r.noRoom) runs.add(step.name, { at: nowIso(), ms: r.ms, ok: r.code === 0, ...used });
     done(it, r.code ? "fail" : "ok", r.code);
   };
 
@@ -3529,7 +3556,7 @@ export async function runCachedTests(c: Config, W: string, o: CachedTestsOptions
     const first = red as Item | null, by = stopping as Item | null, code = (first ? outs[parts.indexOf(first)].code : 0) || (outs.find((r) => r.code)?.code ?? 0);
     for (const [k, p] of parts.entries()) {
       const r = outs[k], est = d.known ? ` (expected ~${fmtDuration(d.parts[k].ms)})` : "";
-      const state = r.outOfMemory ? "out of memory" : r.code ? `fail (exit ${r.code})` : r.stopped ? `stopped${by && by !== p ? ` — ${by.label} failed` : ""}` : r.timedOut ? "stopped by the time limit" : "ok";
+      const state = r.outOfMemory ? "out of memory" : r.noRoom ? "a full drive" : r.code ? `fail (exit ${r.code})` : r.stopped ? `stopped${by && by !== p ? ` — ${by.label} failed` : ""}` : r.timedOut ? "stopped by the time limit" : "ok";
       line(`${p.label}: ${state} — ${p.todo.length} file${p.todo.length === 1 ? "" : "s"} in ${fmtDuration(r.ms)}${est}`);
     }
     const fl = floorLine(outs.flatMap((r) => [...r.passed].map(([unit, ms]) => ({ unit, ms }))), Math.max(...outs.map((r) => r.ms)));
@@ -3538,7 +3565,7 @@ export async function runCachedTests(c: Config, W: string, o: CachedTestsOptions
     const timedOut = (!code || !!o.everyUnit) && outs.some((r) => r.timedOut), stopped = !code && !timedOut && outs.some((r) => r.stopped);
     // A part cut short says too little about the CPUs that all of them use.
     const cpuMs = outs.some((r) => r.stopped || r.timedOut || r.cpuMs === null) ? null : outs.reduce((a, r) => a + r.cpuMs!, 0);
-    finish(it, { code, timedOut, stopped, ms: Math.max(...outs.map((r) => r.ms)), cpuMs, parts: N, outOfMemory: outs.find((r) => r.outOfMemory)?.outOfMemory });
+    finish(it, { code, timedOut, stopped, ms: Math.max(...outs.map((r) => r.ms)), cpuMs, parts: N, outOfMemory: outs.find((r) => r.outOfMemory)?.outOfMemory, noRoom: outs.find((r) => r.noRoom)?.noRoom });
     if (code) result.code ||= code;
     if (timedOut) [result.timedOut, result.code] = [true, result.code || TESTS_TIMEOUT_EXIT];
     return !result.code;
@@ -3592,7 +3619,7 @@ export async function runCachedTests(c: Config, W: string, o: CachedTestsOptions
       const go = block.length > 1 ? await runGroup(block, i) : block[0].split ? await runSplit(block[0], i) : await runAlone(block[0], i);
       i += block.length;
       made.blockEnds(() => pl.tree.files, inputOf);
-      if (!go && (!o.everyUnit || result.timedOut || o.signal?.aborted)) return result;
+      if (!go && (!o.everyUnit || result.timedOut || result.noRoom || o.signal?.aborted)) return result;
     }
     allAnswered();
     return result;
@@ -3660,7 +3687,8 @@ export async function cacheRun(c: Config, o: { name: string; inputs: string[] | 
     return 0;
   }
   const r0 = Date.now();
-  const r = await runBounded(o.cmd, cwd, process.env, false, 0);
+  const r = await runBounded(o.cmd, cwd, process.env, false, 0, {}, undefined, { room: { paths: writesTo(c, W), took: readTook(c) } });
+  if (r.noRoom) console.log(`${o.name}: did not finish: ${noRoomText(r.noRoom)} — nothing recorded`);
   /** None of its inputs changed while it ran. */
   const same = () => {
     try {
@@ -3669,7 +3697,7 @@ export async function cacheRun(c: Config, o: { name: string; inputs: string[] | 
       return false;
     }
   };
-  if (r.code && key && !fromOutside(r.code)) {
+  if (r.code && key && !fromOutside(r.code) && !r.noRoom) {
     const u = { step: o.name, unit: "" };
     store.red(key, u);
     noteFlaky(c, W, store, key, u, null, () => store.wasGreen(key) && same(), process.env.VIXTAB_PHASE);

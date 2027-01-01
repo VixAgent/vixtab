@@ -18,6 +18,7 @@ import { worktreeRoot } from "../core/testcache.ts";
 import { barsOn, errorLine, gateLine, nameOf, progress, projectProgress, resultOfError } from "../core/progress.ts";
 import { processesInside, stopPids } from "../core/proc.ts";
 import { deleteTree, stayedWarning } from "../core/rmtree.ts";
+import { NoRoomError, readTook, writesTo } from "../core/room.ts";
 import { commandText, git, gitOk, runBounded, shellCommand, withPipefail } from "../core/run.ts";
 import { type FileClass, type Pkg, type Selection, classify, fullSelection, select, selectionLine, treeAt } from "../core/select.ts";
 import { IS_WIN, fail, fmtLimit, isInside, native, nowIso, parseDurationSec } from "../core/util.ts";
@@ -145,7 +146,8 @@ async function fullRun(c: Config, a: Args): Promise<void> {
     if (c.setup) {
       p.phase("setup");
       console.log(`== Setup: ${c.setup}`);
-      const r = await runBounded(shellCommand(c.setup), W, process.env, false, timeoutSec! * 1000);
+      const r = await runBounded(shellCommand(c.setup), W, process.env, false, timeoutSec! * 1000, {}, undefined, { room: { paths: writesTo(c, W), took: readTook(c) } });
+      if (r.noRoom) throw new NoRoomError(r.noRoom, "nothing recorded", r.code, "The setup did not finish");
       if (r.timedOut || r.code !== 0) fail(`Setup ${r.timedOut ? `timed out after ${fmtLimit(timeoutSec!)}` : `failed (exit ${r.code})`} — nothing recorded.`, r.timedOut ? TEST_TIMEOUT_EXIT : r.code || 1);
     }
     const sel = c.merge.select ? fullSelection("vixtab gate --full") : null;

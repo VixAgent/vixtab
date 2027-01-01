@@ -6,6 +6,7 @@ import { gateStateOf } from "../src/core/gatewt.ts";
 import { HOUR, back, bad, behind, cheap, check, config, files, flaky, merged, next, none, said, slow, src, tickets, together, where } from "./checkrepo.ts";
 import { concurrent } from "./e2e.ts";
 import { type Project, handRepo, verified } from "./handrepo.ts";
+import { printed } from "./printed.ts";
 
 const { project } = handRepo("vixtab-batchcheckout-");
 
@@ -51,7 +52,7 @@ describe("nothing but a test command", () => {
     expect([where(p, "check"), back(p, ts)]).toEqual([[`wt-${a}`, `wt-merge ${b} ${c}`, `wt-${b}`, `wt-${c}`], none(ts)]);
     next(p, HOUR);
     expect(await said(p)).toEqual([expect.stringMatching(/one at a time, each tested in its own worktree: Tests failed \(exit 6\) in a clean checkout, green in the own worktree of T-002, T-003; since \d{4}-.*; the checkout lacks local\.txt; it ended: there is no local\.txt; tried again after \d{4}-.* — commit what they need or let "setup" create it/)]);
-    expect(JSON.parse((await p.vt(p.P, "doctor", "--json")).out).filter((x: any) => x.name === "merges")).toEqual([expect.objectContaining({ status: "WARN", fix: expect.stringContaining('let "setup" create it') })]);
+    expect(printed(await p.vt(p.P, "doctor", "--json")).filter((x: any) => x.name === "merges")).toEqual([expect.objectContaining({ status: "WARN", fix: expect.stringContaining('let "setup" create it') })]);
 
     expect((await p.ok("ticket", "merge", d)).out).toMatch(/one ticket at a time.*there is no local\.txt/);
     next(p, 0);

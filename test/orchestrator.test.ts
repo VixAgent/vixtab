@@ -14,6 +14,7 @@ import { emitEvent } from "../src/core/events.ts";
 import { alive } from "../src/core/proc.ts";
 import { IS_WIN, VixError, sleep } from "../src/core/util.ts";
 import { gitWith } from "./git.ts";
+import { printed } from "./printed.ts";
 import { LIMIT, until } from "./wait.ts";
 
 const root = mkdtempSync(join(tmpdir(), "vixtab-orchestrator-"));
@@ -367,7 +368,7 @@ describe("cli", () => {
     expect(r.lines[2]).toMatchObject({ seq: 3, event: "ask T-001 #1", source: "wait", kind: "event", session_id: sid, answer: "answer: [wait] ask T-001 #1" });
     const s = vt(P, "orchestrator", "status");
     expect(s.out).toMatch(/^orchestrator orchestrator: running \(pid \d+\)\nsession \S+ · turns 3 · hand-overs 0 · context 1000 tokens · queued 0 · last turn /);
-    expect(JSON.parse(vt(P, "orchestrator", "status", "--json").out)).toMatchObject({ running: true, state: { sessionId: sid, seq: 3 } });
+    expect(printed(vt(P, "orchestrator", "status", "--json"))).toMatchObject({ running: true, state: { sessionId: sid, seq: 3 } });
     expect(vt(P, "orchestrator", "run", "--headless", "--no-gate", "--no-stdin").code).toBe(5); // one run per name
     const st = vt(P, "orchestrator", "stop");
     expect([st.code, /^Stopped the orchestrator orchestrator \(pid \d+\)\./.test(st.out)]).toEqual([0, true]);

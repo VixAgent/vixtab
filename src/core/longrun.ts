@@ -114,7 +114,13 @@ export class LongRun {
     } catch (e) {
       return this.goOn(`${why}, but a new process cannot be started: ${errorLine(e)}`), false;
     }
-    if (!(await this.held!.give(pid))) {
+    let given: boolean;
+    try {
+      given = await this.held!.give(pid);
+    } catch (e) {
+      return this.goOn(`${why}, but its lock cannot be given to a new process: ${errorLine(e)}`), false; // still its own
+    }
+    if (!given) {
       const log = native(lastOutput(o.log));
       // Its lock is a dead process's now. Whoever finds it takes it: this one, unless somebody who lives was faster.
       for (this.held = null; !(this.held = L.tryTake(o.lock, o.note)); await sleep(100)) {

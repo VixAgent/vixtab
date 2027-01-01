@@ -5,6 +5,9 @@
 //  - it was green: the key goes into its own note, if that is still there;
 //  - it was red: its note stays without a key, as it may have written over what a run beside it has made. Red is what builds on it: no note.
 // Whatever is lost, or there twice, costs 1 more run of the step.
+//
+// How long a step took here is noted beside that, in <git dir>/vixtab/took/. It says nothing of what is here, so it stays when the worktree is cleaned (a
+// build folder that is kept is still warm) and goes with the worktree.
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { type Owner, gone, me } from "./locks.ts";
@@ -55,6 +58,43 @@ export function ranIn(W: string, step?: string): Record<string, string> {
   if (existsSync(oldFile(W))) return {};
   return Object.fromEntries([...notesIn(W, step === undefined ? undefined : idOf(step)).values()].flatMap(([x, ...more]) => (!more.length && x.note?.key ? [[x.note.step, x.note.key]] : [])));
 }
+/** How long a step took in a worktree. first: its first run here is under way, or was not green. */
+type Took = { ms?: number; first?: true };
+const tookDir = (W: string) => join(gitDirs(W).dir, "vixtab", "took"), tookFile = (W: string, step: string) => join(tookDir(W), idOf(step));
+/** In took/: steps ran here before their times were noted; which ones, the cleans have forgotten. */
+const olderFile = (W: string) => join(tookDir(W), "older");
+function readTook(W: string, step: string): Took | null {
+  try {
+    return JSON.parse(readFileSync(tookFile(W, step), "utf8"));
+  } catch {
+    return null;
+  }
+}
+/** An estimate reads it, so never an error. */
+function putTook(W: string, file: string, t: Took): void {
+  try {
+    mkdirSync(tookDir(W), { recursive: true });
+    writeAtomic(file, JSON.stringify(t));
+  } catch {}
+}
+/** Notes of runs, and no took/: they are of a vixtab that noted no times. Asked before a new note comes and before the notes go. */
+function noteOlder(W: string): void {
+  if (!existsSync(tookDir(W)) && (existsSync(oldFile(W)) || notesIn(W).size)) putTook(W, olderFile(W), {});
+}
+/** Step `step` is about to start in W: whether that is its first run here, as far as is known. A 2nd run after a red one is none: it finds what that one has built. */
+function tookStarts(W: string, step: string): void {
+  noteOlder(W);
+  const took = readTook(W, step), first = !took && !existsSync(olderFile(W)) && !existsSync(oldFile(W)) && !notesIn(W, idOf(step)).size;
+  if (!took || took.first) putTook(W, tookFile(W, step), first ? { first } : {});
+}
+/** What the last green run of step `step` in W took (ms); null: none is known. */
+export const tookIn = (W: string, step: string): number | null => readTook(W, step)?.ms ?? null;
+/** The run of `step` in W that is under way was green and took `ms`. Whether it was the step's first one in this worktree. */
+export function tookHere(W: string, step: string, ms: number): boolean {
+  const first = !!readTook(W, step)?.first;
+  putTook(W, tookFile(W, step), { ms });
+  return first;
+}
 /** A new note of this process for `step` in W. */
 function put(W: string, step: string, more: Pick<Note, "over"> = {}): string {
   const dir = dirOf(W), file = join(dir, `${idOf(step)}.${process.pid}-${++runs}`);
@@ -64,6 +104,7 @@ function put(W: string, step: string, more: Pick<Note, "over"> = {}): string {
 }
 /** Step `step` starts in W. */
 export function ranStarts(W: string, step: string): void {
+  tookStarts(W, step);
   const file = put(W, step), old = existsSync(oldFile(W));
   mine.set(mineOf(W, step), file);
   // An older vixtab may have run any step here since: the notes of all of them go, and its file only once they are gone, as it is what says so.
@@ -92,6 +133,7 @@ export function ranEnds(W: string): void {
 }
 /** Worktree W is about to be cleaned. It throws when a note cannot go: what the step has made would be taken for something that is still here. */
 export function forgetRan(W: string): void {
+  noteOlder(W);
   rmSync(dirOf(W), { recursive: true, force: true });
   rmSync(oldFile(W), { force: true });
   forgetMade(W);

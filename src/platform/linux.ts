@@ -27,6 +27,9 @@ function capPlan(mode: CapMode = "auto"): CapPlan {
 /** The file of a wrapper (nice, systemd-run). */
 const found = (name: string) => which(name) ?? name;
 
+let libc: any;
+const F_SETSIG = 10, F_SETLEASE = 1024, F_RDLCK = 0, SIGURG = 23;
+
 let named = 0;
 /** The command line of one capped run and the name of its cap: "cgroup:<folder>", "user:<scope>", "system:<scope>". A cgroup that cannot be set up falls back to prlimit. */
 function cappedRun(cmd: string[], capMB: number, mode: CapMode = "auto", low = true): { argv: string[]; cap: string | null } {
@@ -103,6 +106,22 @@ export const linux: Platform = {
     const list = this.memoryUse(), below = Map.groupBy(list, (p) => p.ppid);
     const sum = (pid: number): number => (below.get(pid) ?? []).reduce((t, p) => t + p.ramMB + sum(p.pid), 0);
     return runs.map((r) => (list.length ? Math.round(sum(r.pid)) : null));
+  },
+
+  // The kernel gives a read lease on a file only while nobody has it open for writing, and none where it does not know. It ends with the close.
+  nobodyWrites(file) {
+    let fd = -1;
+    try {
+      const { dlopen, FFIType: T } = require("bun:ffi");
+      libc ??= dlopen("libc.so.6", { fcntl: { args: [T.i32, T.i32, T.i64], returns: T.i32 } }).symbols;
+      fd = openSync(file, "r");
+      // Whoever opens it to write meanwhile waits for that end, and this process gets a signal: one that does nothing, instead of SIGIO, which ends it.
+      return libc.fcntl(fd, F_SETSIG, SIGURG) === 0 && libc.fcntl(fd, F_SETLEASE, F_RDLCK) === 0;
+    } catch {
+      return false;
+    } finally {
+      if (fd >= 0) closeSync(fd);
+    }
   },
 
   startedAt(pid) {

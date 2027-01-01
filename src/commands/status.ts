@@ -16,6 +16,7 @@ import { native } from "../core/util.ts";
 import { compareVersions, installedExtensionVersions } from "../core/versions.ts";
 import { platform } from "../platform/index.ts";
 import { ensureWorker, handoverLines } from "../core/handover.ts";
+import { roomCheck, roomJson } from "./worktree.ts";
 import { verifyLines } from "../core/verifystate.ts";
 import { VERSION } from "../version.ts";
 import { BIN_DIR } from "./setup.ts";
@@ -28,8 +29,9 @@ the vixtab CLI (this program and ~/.vixtab/bin), the VS Code extension (installe
 keeps the version it started with until it is reopened), the skills (scope, copies, the version stamped in each), the board,
 the heavy slots of the machine (vixtab heavy --show: the project of each run that holds one), the long operations running
 in this project (vixtab progress: merges, heavy runs, gate and usage waits), the merge worker with what is handed over to it
-and what it returned, and whether main is verified, with the tests that
-are red on it (vixtab verify).
+and what it returned, whether main is verified, with the tests that
+are red on it (vixtab verify), and the room on the drives that the project writes to, with the largest build folders
+(their sizes are those that vixtab doctor or worktree list measured last).
 --offline: do not fetch the main branch (a legacy board on it is read from what is already fetched).
 --headless (chosen automatically when no VS Code is installed): a runner without VS Code. No extension or tab lines; instead
 the checks of vixtab doctor --headless (claude CLI or VIXTAB_CLAUDE_BIN wrapper, login, board and worktree folders, remote,
@@ -96,6 +98,7 @@ export async function status(argv: string[]): Promise<void> {
     board,
     heavy: heavyJson(),
     running: runningJson(c),
+    room: c ? roomJson(c) : null,
     merges: c ? handoverLines(c) : [],
     main: c ? verifyLines(c) : [],
   };
@@ -121,6 +124,7 @@ export async function status(argv: string[]): Promise<void> {
   if (board.warning) console.log(`             Warning: ${board.warning}`);
   console.log(heavyLine());
   console.log(runningLines(c));
+  if (c) console.log(roomLine(c));
   printMain(out.merges, out.main);
   if (!skillsHere) console.log(`Enable it: click VixTab in the status bar of this repository, or run ${scope === "global" ? "vixtab setup" : "vixtab skills install"}.`);
 }
@@ -131,7 +135,7 @@ async function headlessStatus(a: ReturnType<typeof parseArgs>, repo: string | nu
   const bad = checks.filter((x) => x.status === "FAIL").length;
   process.exitCode = bad ? 1 : 0;
   const path = native(join(BIN_DIR, `vixtab${platform.exeSuffix}`));
-  if (has(a, "json")) return void console.log(JSON.stringify({ project: repo, headless: true, ready: !bad, cli: { thisProgram: VERSION, installed: cli, path }, board, heavy: heavyJson(), running: runningJson(c), merges: c ? handoverLines(c) : [], main: c ? verifyLines(c) : [], checks }, null, 1));
+  if (has(a, "json")) return void console.log(JSON.stringify({ project: repo, headless: true, ready: !bad, cli: { thisProgram: VERSION, installed: cli, path }, board, heavy: heavyJson(), running: runningJson(c), room: c ? roomJson(c) : null, merges: c ? handoverLines(c) : [], main: c ? verifyLines(c) : [], checks }, null, 1));
   console.log(
     repo
       ? `VixTab in ${native(repo)} (headless, no VS Code): ${bad ? `NOT READY, ${bad} check(s) failed` : "ready"}`
@@ -144,6 +148,7 @@ async function headlessStatus(a: ReturnType<typeof parseArgs>, repo: string | nu
   }
   console.log(heavyLine());
   console.log(runningLines(c));
+  if (c && !checks.some((x) => x.name === "room")) console.log(roomLine(c));
   printMain(c ? handoverLines(c) : [], c ? verifyLines(c) : []);
   for (const x of checks) console.log(checkLine(x).replace(/^/gm, "  "));
 }
@@ -159,6 +164,8 @@ const runningLines = (c: Config | null) => {
   const runs = c ? projectProgress(c) : [], o = { bar: barsOn() }; // a bar where the fraction is known (no part lines here)
   return runs.length ? [`  running    ${progressLine(runs[0], Date.now(), o)}`, ...runs.slice(1).map((r) => `             ${progressLine(r, Date.now(), o)}`)].join("\n") : "  running    nothing (vixtab progress)";
 };
+/** The room on the drives, and the build folders as they were measured last. */
+const roomLine = (c: Config) => ((r) => `  room       ${r.status === "WARN" ? "Warning: " : ""}${r.detail}`)(roomCheck(c, false));
 /** The machine's heavy slots (shared by every project): who holds one, from which project. */
 /** One holder of the pool; cpus: null when its note has none (an older vixtab); cpusDeclared: false for the default weight. */
 const slotJson = (h: HeavySlot) => ({ name: h.name, project: h.project || null, pid: h.owner.pid, since: h.owner.at, capMB: h.capMB, cpus: h.cpus, cpusDeclared: h.declared, command: h.command });

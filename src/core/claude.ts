@@ -106,6 +106,18 @@ export function cleanEnv(): Record<string, string> {
 export const ANSI = /\x1b\[[0-9;?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[=>78DEHM]/g;
 export const flat = (s: string) => s.replace(ANSI, "").replace(/\s+/g, "");
 
+/**
+ * Keys for a program that VixTab runs in a terminal. One that has ended reads none, and that is no error of the write: it can end at any moment, also between
+ * 2 keys. Windows says EPIPE then, and later that the terminal is closed; bun may not know the exit code yet. Who needs to know asks for it (exitCode).
+ */
+export function press(p: { exitCode: number | null; terminal: { closed: boolean; write(s: string): unknown } }, keys: string): void {
+  try {
+    p.terminal.write(keys);
+  } catch (e) {
+    if (p.exitCode === null && !p.terminal.closed && (e as NodeJS.ErrnoException).code !== "EPIPE") throw e;
+  }
+}
+
 export class TrustNeeded extends Error {}
 
 /**
@@ -302,12 +314,12 @@ async function runToTitle(id: string, transcript: string, label: string, cwd: st
       },
     },
   } as any);
-  const type = (s: string) => p.terminal.write(s);
+  const type = (s: string) => press(p, s), ended = () => p.exitCode !== null;
   /** Type a line, and Enter once the CLI shows it (or after `ms`: how it draws a line is not fixed). */
   const enter = async (s: string, ms = 500) => {
     const seen = screen.length;
     type(s);
-    await holds(() => flat(screen.slice(seen)).includes(flat(s)), ms);
+    await holds(() => flat(screen.slice(seen)).includes(flat(s)) || ended(), ms);
     type("\r");
   };
   const abort = (code: number, why: string): never => {
@@ -316,6 +328,8 @@ async function runToTitle(id: string, transcript: string, label: string, cwd: st
     } catch {}
     fail(`${why}\n--- CLI screen (tail) ---\n${screen.replace(ANSI, "").slice(-1500)}`, code);
   };
+  /** What did not come: because the CLI has ended, or else `why`. */
+  const missing = (why: string) => abort(3, ended() ? `Claude CLI exited early (code ${p.exitCode})` : why);
   try {
     let ready = false, trustAnswered = false;
     const prompts = () => /bypasspermissions|forshortcuts/i.test(flat(screen));
@@ -346,11 +360,11 @@ async function runToTitle(id: string, transcript: string, label: string, cwd: st
         screen = "";
         await sleep(1000);
       }
-      if (p.exitCode !== null) abort(3, `Claude CLI exited early (code ${p.exitCode})`);
+      if (ended()) break;
     }
-    if (!ready) abort(3, "Claude CLI not ready after 60 s");
+    if (!ready || ended()) missing("Claude CLI not ready after 60 s");
     const startMs = Date.now() - from;
-    for (let attempt = 0; attempt < 2 && !titled(); attempt++) {
+    for (let attempt = 0; attempt < 2 && !titled() && !ended(); attempt++) {
       if (attempt) {
         type("\x1b");
         await sleep(300);
@@ -358,19 +372,18 @@ async function runToTitle(id: string, transcript: string, label: string, cwd: st
         await sleep(300);
       }
       await enter(`/rename ${label}`);
-      await holds(titled, 10_000);
+      await holds(() => titled() || ended(), 10_000);
     }
-    if (!titled()) abort(3, `Claude CLI did not write the session title to ${native(transcript)}`);
+    if (!titled()) missing(`Claude CLI did not write the session title to ${native(transcript)}`);
     if (o.model) {
       await enter(`VixTab opened this tab on the ${o.model} model. Reply with one word: ready`);
       let a: Answer | null = null;
-      for (let i = 0; i < 240 && !(a = lastAnswer(transcript))?.done; i++) await sleep(500);
-      if (!a?.done) abort(3, `the ${o.model} model did not answer within 120 s`);
+      for (let i = 0; i < 240 && !(a = lastAnswer(transcript))?.done && !ended(); i++) await sleep(500);
+      if (!a?.done) missing(`the ${o.model} model did not answer within 120 s`);
       else if (a.model === SYNTHETIC) abort(3, `the model "${o.model}" did not answer: ${a.text.slice(0, 300)}`);
     }
     // The lines that a tab needs come after the title, sooner than the CLI took to start on this machine just now. One that keeps them until it
     // ends writes them then: it is asked to end all the same.
-    const ended = () => p.exitCode !== null;
     await holds(() => resumable(transcript) || ended(), startMs);
     if (!ended()) await enter("/exit", 300);
     // Whatever it still has to write is lost when it is stopped: one that has not written those lines gets as long as for its start.

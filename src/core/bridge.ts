@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { basename, join } from "node:path";
 import { platform } from "../platform/index.ts";
 import { registry } from "./claude.ts";
+import { excludeFromGit } from "./exclude.ts";
 import { alive } from "./proc.ts";
 import { which } from "./program.ts";
 import { run } from "./run.ts";
@@ -216,11 +217,11 @@ export async function openTicketWindow(repo: string, waitMs = 60_000): Promise<n
   const before = new Set(windows().map((w) => w.pid));
   const dir = join(repo, ".vixtab", "windows");
   mkdirSync(dir, { recursive: true });
-  const exclude = join(repo, ".git", "info", "exclude");
   try {
-    const cur = existsSync(exclude) ? readFileSync(exclude, "utf8") : "";
-    if (!cur.split(/\r?\n/).includes("/.vixtab/")) writeFileSync(exclude, cur + (cur && !cur.endsWith("\n") ? "\n" : "") + "/.vixtab/\n");
-  } catch {}
+    excludeFromGit(repo, "/.vixtab/");
+  } catch (e) {
+    console.error(`Warning: ${(e as Error).message}. Keep .vixtab/ out of your commits yourself.`); // the window opens all the same
+  }
   // The project's name leads the title, in brackets, so a ticket window says which project opened it: "[my-app] VixTab tickets 2".
   const project = basename(repo);
   let n = 1;

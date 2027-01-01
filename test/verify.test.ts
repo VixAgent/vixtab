@@ -6,6 +6,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readUnits } from "../src/core/verifystate.ts";
 import { cli, concurrent } from "./e2e.ts";
+import { printed } from "./printed.ts";
 import { verified, verifyRepo, wasVerified } from "./verifyrepo.ts";
 
 const { sh, project } = verifyRepo("vixtab-verify-");
@@ -43,7 +44,7 @@ describe("a dependency no rule sees", () => {
     const said = status.out.split("\n").map((l) => l.trim().replace(/^verified +/, "")).filter((l) => /^(main|red):/.test(l));
     expect(said[0]).toBe(`main: verified up to ${first.slice(0, 10)}, 4 commits since, red, verification is off`);
     expect(said).toContain(`red: test/c.test.ts ("renders") is red on ${last.slice(0, 10)}, since ${two.sha.slice(0, 10)} (${two.id} New greeting: templates/page.txt)`);
-    expect(JSON.parse(timeline.out).rows.find((r: any) => r.id === one.id).markers.at(-1)).toMatchObject({ type: "main-red" });
+    expect(printed(timeline).rows.find((r: any) => r.id === one.id).markers.at(-1)).toMatchObject({ type: "main-red" });
     expect(doctor.out).toContain("test/a.test.ts");
     expect([wFirst.code, wOne.code, wOne.out + wOne.err, wBad.code]).toEqual([0, 1, expect.stringContaining("test/a.test.ts"), 2]);
   });

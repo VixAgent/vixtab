@@ -83,7 +83,7 @@ Tickets run in parallel by default. A session waits only for a real reason, and 
 - **One-line assignments.** The protocol lives in a Claude Code skill, read once; tickets carry the files, the expected result
   and the exact test command, so a session does not have to explore the repository.
 - **Waiting costs nothing.** A background `vixtab wait` wakes the orchestrator only on events: `done`, `returned`,
-  `ready`, `ask`, `rebase`, `gone`, `main-red`. There is no polling loop in the conversation.
+  `ready`, `ask`, `rebase`, `gone`, `main-red`, `no-room`. There is no polling loop in the conversation.
 - **Opening a tab costs nothing.** No model turn runs to create the session, and the tab uses your default model.
 - **Cheaper models for simple tickets.** `vixtab ticket new … --model sonnet` runs that ticket's tab on Sonnet; your default stays.
 - **A fresh orchestrator.** When the orchestrator's own context grows, it writes a short note, opens *Orchestrator-2* and
@@ -125,6 +125,9 @@ thread.
 - **Warm builds, a clean checkout.** Batches are tested in one fixed worktree of the project, so build folders keyed on its path
   stay warm. It is used in every project as soon as 2 tickets wait, without a setting. When the project's tests need a file
   that git ignores, no ticket comes back for it: each is tested in its own worktree, and `vixtab doctor` says what is missing.
+- **A full drive is no red test.** When a run meets one, no ticket comes back and nothing is recorded: the tickets keep their places, a
+  notification says what is missing (*Show what can go* lists the build folders that nobody uses), and the merges go on by themselves
+  once there is room. Only a ticket that fills the drive alone, though there was room enough, comes back. `vixtab status` and `vixtab doctor` show the room left, and warn when less is free than went during the last batch.
 - **Only the tests a change needs:** with `merge.select` in the config, a docs-only change runs no tests (or a docs check), a
   change in a workspace package (bun, npm, pnpm, or a Cargo crate) tests that package and the packages that depend on it, and a
   lockfile or root config change runs everything. An error never means fewer tests, and what merges skip runs on `main`

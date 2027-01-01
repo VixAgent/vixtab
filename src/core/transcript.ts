@@ -21,7 +21,7 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CACHE } from "./bridge.ts";
-import { type SessionEntry, ANSI, claudeDir, claudeVersion, cleanEnv, flat, projectDir, registry, transcriptPath } from "./claude.ts";
+import { type SessionEntry, ANSI, claudeDir, claudeVersion, cleanEnv, flat, press, projectDir, registry, transcriptPath } from "./claude.ts";
 import type { Check } from "./headless.ts";
 import { spawnOwn } from "./program.ts";
 import { fail, native, nowIso, sleep, tidy, writeAtomic } from "./util.ts";
@@ -255,7 +255,7 @@ export async function importCheck(bin: string, o: { force?: boolean; timeoutMs?:
   } finally {
     if (p && p.exitCode === null) {
       for (let i = 0; i < 2; i++) {
-        p.terminal.write("\x03"); // Ctrl-C twice: exit without a command in the prompt history
+        press(p, "\x03"); // Ctrl-C twice: exit without a command in the prompt history
         await sleep(400);
       }
       for (let i = 0; i < 20 && p.exitCode === null; i++) await sleep(250);

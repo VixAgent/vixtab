@@ -58,6 +58,16 @@ export function statusText(code: number): string {
   return text.split(/[\r\n]+/).at(-1)!.replace(/\.(\s.*)?$/, "");
 }
 
+/** What Windows says of a Win32 error, in the language of this machine; "": nothing. */
+export function systemText(code: number): string {
+  try {
+    const k = kernel(), buf = new Uint16Array(2048), n = k.FormatMessageW(0x1200, null, code, 0, ptr(buf), buf.length, null); // _FROM_SYSTEM, _IGNORE_INSERTS
+    return n ? Buffer.from(buf.buffer, 0, 2 * n).toString("utf16le").trim().replace(/\.$/, "") : "";
+  } catch {
+    return ""; // Windows' own functions cannot be called here
+  }
+}
+
 /** A process for good: Windows gives the pid of one that has ended to another, but not with the same start. born: FILETIME, 100 ns since 1601. */
 export type Started = { pid: number; born: bigint };
 /** When the process behind a handle started; 0n: not known. */

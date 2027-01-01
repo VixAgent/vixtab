@@ -29,8 +29,9 @@ import { PRIVATE_ENV, privateEnv, privateEnvText } from "../core/ports.ts";
 import { git, gitOk, gitRemote, refAt } from "../core/run.ts";
 import { formatUsage, ticketUsage } from "../core/ticketusage.ts";
 import { unlockHalfMade } from "../core/gitleft.ts";
-import { excludeLocally, removeWorktree, stopInside } from "../core/ticketwt.ts";
-import { VixError, fail, isReservedName, native, nowIso, sleep, slugify, today } from "../core/util.ts";
+import { excludeFromGit } from "../core/exclude.ts";
+import { removeWorktree, stopInside } from "../core/ticketwt.ts";
+import { VixError, fail, isReservedName, native, nowIso, sleep, orSay, slugify, tidy, today, writeAtomic } from "../core/util.ts";
 import { doneTicket, requireAnswer } from "./ticketdone.ts";
 import type { FinishResult } from "./ticketmerge.ts";
 import { type ResumeWhy, lastSessionHeadless, resumeHeadless, resumeOptions, resumePrompt } from "./session.ts";
@@ -380,21 +381,37 @@ export async function ticket(argv: string[]): Promise<void> {
       if (from !== undefined && (from.startsWith("-") || /\s/.test(from))) fail(`--from ${from}: not a branch or commit`, 2);
       const dir = claimDir(c, id);
       const W = worktreeOf(c, id);
-      mkdirSync(join(c.locks, "tickets"), { recursive: true });
-      let created = true, prev: Claim | null = null;
-      try {
-        mkdirSync(dir);
-      } catch {
-        created = false;
+      let created = false, prev: Claim | null = null;
+      const file = join(dir, "claim.json"), writing = `${id} cannot be claimed`;
+      /** What this command wrote into the claim; null: nothing yet. */
+      let mine: string | null = null;
+      const claimAs = (x: Claim) => (writeAtomic(file, JSON.stringify(x)), (mine = JSON.stringify(x)));
+      orSay(writing, () => {
+        mkdirSync(join(c.locks, "tickets"), { recursive: true });
+        try {
+          mkdirSync(dir);
+          created = true;
+        } catch (e: any) {
+          if (e?.code !== "EEXIST") throw e;
+        }
+      });
+      if (!created) {
         prev = readClaim(c, id);
         if (isDone(c, id)) fail(`${id} is already done (by ${prev?.session ?? "?"}).`, 5);
         if (!has(a, "takeover")) fail(`${id} is held by ${prev?.session ?? "?"} since ${prev?.at ?? "?"}. Pick another ticket (vixtab ticket list), or continue it with --takeover.`, 5);
       }
-      // A refusal gives back the claim this command made.
-      const refuse = (msg: string, code: number): never => {
+      /** The claim as it was before this command, unless it says something else than this command wrote: then it is another one's by now. */
+      const giveBack = () => {
+        let now: string | null = null;
+        try {
+          now = readFileSync(file, "utf8");
+        } catch {}
+        if (now !== mine) return;
         if (created) rmSync(dir, { recursive: true, force: true });
-        return fail(msg, code);
+        else if (mine !== null) prev ? claimAs(prev) : tidy(file);
       };
+      // A refusal gives back the claim this command made.
+      const refuse = (msg: string, code: number): never => (giveBack(), fail(msg, code));
       if (!created && (await withdraw(c, id)) === "pushing") fail(`${id} is on its way to ${c.branch} right now: look again in a minute (vixtab ticket list)`, 5);
       const kept = existsSync(W);
       if (kept && !has(a, "takeover")) refuse(`worktree ${native(W)} already exists without a claim — inspect it, then claim with --takeover`, 5);
@@ -405,9 +422,9 @@ export async function ticket(argv: string[]): Promise<void> {
       const takeover = !created || kept;
       // The branch is recorded with the claim: merge, done and release use it (branchOf).
       const branch = on ?? wanted ?? prev?.branch ?? defaultBranch(id);
-      writeFileSync(join(dir, "claim.json"), JSON.stringify({ session: who, at: nowIso(), host: hostname(), branch } satisfies Claim));
       let start: { args: string[]; from: string } | null = null;
       try {
+        orSay(writing, () => claimAs({ session: who, at: nowIso(), host: hostname(), branch }));
         const f = gitRemote(c.repo, "fetch", "-q", c.remote, c.branch);
         if (f.code !== 0)
           console.error(`Warning: git fetch ${c.remote} ${c.branch} failed (${(f.err || f.out).trim().split("\n")[0] || `exit ${f.code}`}) — the worktree starts from the last fetched ${mainRef(c)}; merge rebases it on main.`);
@@ -421,7 +438,7 @@ export async function ticket(argv: string[]): Promise<void> {
         if (!kept) start = worktreeStart(c, W, branch, from, wanted !== undefined);
         await commitOnBoard(c, `tickets: ${id} claimed by ${who}`, statusEdit(c, id, STATUS.doing(who), `${STATUS.doing(who)} — session **${who}**, worktree \`wt-${id}\`, branch \`${branch}\` (${today()})`));
       } catch (e) {
-        if (created) rmSync(dir, { recursive: true, force: true });
+        orSay(`${e instanceof Error ? e.message : e}\n${id}'s claim names ${who} now, and that could not be taken back${prev ? ` (it was ${prev.session}'s)` : ""}`, giveBack);
         throw e;
       }
       if (start) {
@@ -429,7 +446,7 @@ export async function ticket(argv: string[]): Promise<void> {
         const r = git(c.repo, "worktree", "add", "-q", ...start.args);
         if (r.code) fail(`claim ${id}: creating the worktree failed:\n${r.err}\nThe ticket stays locked for ${who}; fix the problem and run claim again with --takeover, or: vixtab ticket release ${id}`);
       } else if (from !== undefined) console.log(`  (--from ${from} is not used: the worktree already exists)`);
-      excludeLocally(W, PRIVATE_ENV);
+      excludeFromGit(W, PRIVATE_ENV);
       const { port, vars } = await privateEnv(c, { ticket: id, n: ticketNumber(c, id), W });
       writeFileSync(join(W, PRIVATE_ENV), privateEnvText(id, vars));
       const tf = ticketFile(c, id, W);

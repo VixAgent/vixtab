@@ -190,11 +190,12 @@ describe("quick tests before a hand-over", () => {
       "test/q.test.ts": area("a").replace("// vixtab-test-deps: src/a.ts", 'import { q } from "../src/q.ts";').replace(/^const v = .*$/m, "const v = q;").replaceAll("a is", "q is").replace('unit: "a"', 'unit: "q"'),
     });
     await verified(p);
-    // How long each took is said here, not measured: a step without files joins the quick ones by its last time, and on a busy machine any of them may take the longest.
+    // How long each took is said here, not measured: a step without files joins the quick ones by its times, and on a busy machine any of them may take the longest.
     const store = new TestStore(join(p.H, "test-cache"));
     for (const [step, unit, minutes] of [["slow", "", 60], ["unit", "test/q.test.ts", 30]] as const) {
-      const { key } = store.getLast(step, unit)!;
-      store.put(key, { ...store.peek(key)!, ms: minutes * 60_000 });
+      const last = store.getLast(step, unit)!, ms = minutes * 60_000;
+      store.put(last.key, { ...store.peek(last.key)!, ms });
+      store.putLast(step, unit, { ...last, recent: [ms] });
     }
     const t = await p.worked({ "src/q.ts": "export const q = -1;\n", "src/b.ts": "export const v = 2;\n" });
     const red = await p.vt(p.P, "ticket", "hand-over", t.id);
@@ -205,6 +206,7 @@ describe("quick tests before a hand-over", () => {
     await p.change(t.W, { "src/q.ts": "export const q = 2;\n" }, "fixed");
     const ok = await p.ok("ticket", "hand-over", t.id);
     expect(ok.out).toContain("== Quick tests: 2 tied to its own changes by imports or learned dependencies; the merge worker runs what else is due (2 now)");
+    expect(ok.out).toContain('   left to the merge worker, as it may take longer in this worktree than those tests: 1 step without "files" (slow)\n');
     await p.idle();
     expect(unitsOf(p.runs())).toEqual(["b", "fast", "q", "slow"]);
     expect((await p.status())[t.id]).toBe("✅ DONE");

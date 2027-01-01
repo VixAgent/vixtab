@@ -12,7 +12,7 @@
 //  - commitOnMain (maingit.ts): legacy-board edits, committed straight onto main with git plumbing: no checkout at all.
 // Fetch and push try again while the remote cannot be reached (gitRemote); a git step that still fails stops the command with
 // git's message (exit NETWORK_EXIT when the remote was unreachable).
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { setPriority } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { platform } from "../platform/index.ts";
@@ -25,7 +25,8 @@ import { ConflictError, MERGE_LOCK, fetchMainOk, locksOf } from "./maingit.ts";
 import { type Progress, readStepHistory, remainingMs } from "./progress.ts";
 import { type InRun, type SaidRed, type SameRun, aboutOf, byRun, redOfRun, saidOf, unitsOfRun } from "./redrun.ts";
 import { which } from "./program.ts";
-import { type RunBox, commandAfterDashes, commandText, git, gitDirs, gitOk, gitRemoteOk, printTee, refAt, runBounded, shellCommand, withPipefail } from "./run.ts";
+import { FREES, NoRoomError, readTook, writesTo } from "./room.ts";
+import { type RunBox, commandAfterDashes, commandText, git, gitDirs, gitOk, gitRemoteOk, headBranch, printTee, refAt, runBounded, shellCommand, withPipefail } from "./run.ts";
 import { overCap } from "./resources.ts";
 import { type Selection, fillPackages, fullSelection, lockedSelection, select, selectionLine, treeAt } from "./select.ts";
 import {
@@ -64,6 +65,44 @@ export function worktreeDirt(W: string): { changed: string[]; untracked: string[
     }
   }
   return { changed, untracked };
+}
+/** What is changed in worktree W, each file with its size and its time: the same later, nobody has touched any of them since. */
+export const changesIn = (W: string): string[] =>
+  gitOk(W, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all").split("\0").filter(Boolean).map((e) => {
+    const s = statSync(join(W, e.slice(3)), { throwIfNoEntry: false });
+    return `${e}\0${s?.size}\0${s?.mtimeMs}`;
+  });
+/**
+ * Take back what a git that could not go on from `branch` to commit `other`, or back, has left half done in worktree W, where nothing was changed before: files of the other commit, whole or cut short, and a rebase in
+ * its middle. `left`: changesIn, right after it. Nothing is touched when one of the files is somebody's (theirs: which), as its session may save one at any moment: it was changed after that, it is alike in both
+ * commits, or it says something that neither has (not in a rebase, which also writes what comes of both: there a file of the ticket that its session saved in the second in which git stopped, before `left` was read,
+ * is taken for git's, and goes). A new file that neither of the two holds stays, and is in nobody's way here.
+ * why: what git says when it cannot, also when it cannot tell whose a file is; on a full drive this needs room, too. Neither: W is on the branch as that has it.
+ */
+export function takeBack(W: string, branch: string, other: string, left: string[]): { why?: string; theirs?: string } {
+  const nameOf = (e: string) => e.slice(3, e.indexOf("\0")), now = changesIn(W), rebase = rebasing(W);
+  const both = [branch, other].map((k) => ({ k, files: new Set(left.length ? gitOk(W, "ls-tree", "-r", "-z", "--name-only", k).split("\0") : []) })), held = (f: string) => both.some((x) => x.files.has(f));
+  const fresh = left.filter((e) => e.startsWith("?? ")).map(nameOf).filter(held), own = left.map(nameOf).filter(held);
+  const moves = new Set(own.length ? [gitOk(W, "diff", "--name-only", "--no-renames", "-z", branch, other), gitOk(W, "log", "--format=", "--name-only", "--no-renames", "-z", `${other}..${branch}`)].flatMap((t) => t.split("\0")) : []);
+  let why: string | undefined;
+  /** It says something that neither has: it is not there, or as one of them has it, whole or cut short. */
+  const says = (f: string) => {
+    const at = join(W, f);
+    if (rebase || !statSync(at, { throwIfNoEntry: false })?.isFile()) return false;
+    const is = readFileSync(at, "utf8").replace(/\uFFFD+$/, ""), has = both.filter((x) => x.files.has(f)).map(({ k }) => git(W, "cat-file", "--filters", `${k}:${f}`));
+    if (has.some((r) => r.code === 0 && r.out.startsWith(is))) return false;
+    const not = has.find((r) => r.code);
+    if (not) why ??= `git cat-file --filters (${f} in ${W}) failed:\n${(not.err || not.out).trim()}`;
+    return !not;
+  };
+  const theirs = [...new Set([...now.filter((e) => !left.includes(e)).map(nameOf), ...left.filter((e) => !now.includes(e)).map(nameOf), ...own.filter((f) => !moves.has(f) || says(f))])];
+  if (theirs.length) return { theirs: `a full drive stopped git there half way, and ${someFiles(theirs)} changed meanwhile, so nothing was taken back: keep what is yours, then run ${rebase ? "git rebase --quit && " : ""}git checkout --force ${branch} there` };
+  if (why) return { why };
+  for (const f of fresh) rmSync(join(W, f), { force: true });
+  const r = left.length || headBranch(W) !== branch ? git(W, "checkout", "-q", "--force", branch) : null;
+  if (r?.code) return { why: `git checkout --force ${branch} (in ${W}) failed:\n${(r.err || r.out).trim()}` };
+  if (rebase) git(W, "rebase", "--quit"); // last: until then the next call knows that it was one
+  return {};
 }
 const someFiles = (fs: string[]) => fs.slice(0, 10).join(", ") + (fs.length > 10 ? ` (+${fs.length - 10} more)` : "");
 /** Why worktree W cannot be merged as it is (worktreeDirt), or null when it can. */
@@ -165,6 +204,10 @@ export type TestRun = {
   box?: (cmd: string[]) => RunBox;
   /** What merge.select chose for this run: VIXTAB_SELECTION and, for affected, the packages (null: not set, no variables). */
   selection?: Selection | null;
+  /** For what ends as a drive is full (NoRoomError): the config, for where it writes and what the last batches took. */
+  room?: Config;
+  /** What is tested is a commit of main without any ticket: see the top of room.ts. */
+  main?: boolean;
   /** Each line of the run's stdout (which then goes through a pipe, passed on unchanged): the progress record's steps. */
   onLine?: (line: string) => void;
   /** merge.final's run: VIXTAB_FINAL=1 (otherwise the variable is removed). */
@@ -285,14 +328,16 @@ export type CacheCounts = { ran: number; cached: number };
  * project's gate can test less), within the time limit. The one place a merge runs its tests.
  * Under merge.select also VIXTAB_SELECTION (full | affected | docs) and, for affected, VIXTAB_AFFECTED_PACKAGES and
  * VIXTAB_AFFECTED_DIRS (newline-separated); without it these 3 are removed from the environment. merge.final's run also gets
- * VIXTAB_FINAL=1 (removed otherwise); a run in the gate worktree gets VIXTAB_WORKTREE set to it.
+ * VIXTAB_FINAL=1 (removed otherwise); a run in the gate worktree gets VIXTAB_WORKTREE set to it. One that met a full drive throws (NoRoomError).
  */
 export async function runTestCommand(W: string, test: string[], r: TestRun): Promise<{ code: number; timedOut: boolean; outOfMemory: string | null }> {
   const env = testEnv(W, r);
   if (r.slot) env[SLOT_ENV] = r.slot;
   if (r.cpus) setCpusEnv(env, r.cpus);
-  const cmd = withPipefail(test);
-  return runBounded(cmd, W, env, !!r.toStderr, r.timeoutSec * 1000, r.box?.(cmd), r.onLine, { capture: r.capture, signal: r.signal });
+  const cmd = withPipefail(test), room = r.room && { paths: writesTo(r.room, W, env), took: readTook(r.room), main: r.main };
+  const { noRoom, ...res } = await runBounded(cmd, W, env, !!r.toStderr, r.timeoutSec * 1000, r.box?.(cmd), r.onLine, { capture: r.capture, signal: r.signal, room });
+  if (noRoom) throw new NoRoomError(noRoom, r.final ? "merge.final" : "the test command", res.code, undefined, W);
+  return res;
 }
 
 /** The environment of a merge's test run (runTestCommand), without its slot: the cached runner sets that per step. */
@@ -375,7 +420,7 @@ export type CachedSteps = {
  * over every step), the phase expects what those units took last time, and each step sets the phase's file counts (ran,
  * cached: the units; failed: the red ones that main does not have too; units, mute: CachedTestsResult). A retry of a
  * step's timeouts (merge.retry) is the phase tests-retry, then the run's phase again; retried / retry: what it ran again. outOfMemory: a run came up against its
- * memory cap (which one, and what raises it): it says nothing about the tests.
+ * memory cap (which one, and what raises it): it says nothing about the tests. A run that met a full drive says nothing either, whatever else was red: it throws (NoRoomError).
  * Without `cached`: runMs and cpuAvg (the machine's average CPU during the run), for a whole retry's load signal.
  */
 export async function gateTests(
@@ -432,7 +477,7 @@ export async function gateTests(
         return b;
       };
       const clock = cpuClock(), t0 = Date.now();
-      const res = await runTestCommand(W, test, { ...r, ...own(), box: placed, onLine });
+      const res = await runTestCommand(W, test, { ...r, ...own(), box: placed, onLine, room: c });
       ok = !res.code;
       return { ...res, waitedMs, runMs: Date.now() - t0, cpuAvg: cpuAvgSince(clock, group) };
     }
@@ -446,7 +491,7 @@ export async function gateTests(
     };
     let later = 0;
     const res = await runCachedTests(c, W, {
-      ...(k.units ? { units: k.units } : {}), everyUnit: k.everyUnit, like: k.like, records: k.records, signal: r.signal, mainRed: r.mainRed, knownRed: r.knownRed, changed: () => changedNames(W, r.base),
+      ...(k.units ? { units: k.units } : {}), everyUnit: k.everyUnit, like: k.like, records: k.records, signal: r.signal, mainRed: r.mainRed, knownRed: r.knownRed, main: r.main, changed: () => changedNames(W, r.base),
       uncovered: false, steps: k.steps, final: k.final, noCache: k.noCache, planner: k.planner, phase: r.phase, baseEnv: testEnv(W, r), toStderr: r.toStderr,
       timeoutSec: r.timeoutSec, slot, box,
       onLine: (l) => {
@@ -470,6 +515,7 @@ export async function gateTests(
             : p.phase(phaseName, { quiet: true }),
       },
     });
+    if (res.noRoom) throw new NoRoomError(res.noRoom.room, res.noRoom.what, res.code, undefined, W);
     ok = !res.code;
     const passed = res.units.filter((u) => u.ok && !u.known && !u.unproven && !u.retried).map((u) => ({ step: u.step, unit: u.unit }));
     const red = res.units.flatMap((u) => (u.known ? [`${u.unit || u.step}, ${redSince(u.known)}`] : []));
@@ -555,17 +601,20 @@ export async function gateRun(
     say(`tests: already green on this exact tree (${recordOrigin(gate.green)}, ${fmtDuration(Date.now() - Date.parse(gate.green.at))} ago) — not run again`);
     return { code: 0, timedOut: false, ...none, counts: { ran: 0, cached: 1 }, label: "already green" };
   }
-  gate?.starts();
-  printTee(`${title}: ${commandText(withPipefail(cmd))}`);
-  const R = c.merge.retry, watch = R.timeouts && R.whole ? new OutputWatch(timeoutRegex(R)) : null;
-  const first = await gateTests(c, W, cmd, watch ? { ...r, capture: (l) => watch.push(l) } : r, o);
-  const { g, retried, retry } = first.code !== 0 && !first.timedOut && !first.outOfMemory ? await retryWhole(c, W, cmd, r, o, first, watch, gate?.expectedMs ?? null, say) : { g: first, retried: [], retry: null };
-  if (g.outOfMemory) say(`tests: did not finish: out of memory — ${(g.outOfMemory = `the test command ${g.outOfMemory}`)}`);
-  // Green only on retry: not recorded (a command must pass the first time to be cached).
-  if (gate && g.code === 0 && !g.timedOut && !retry) gate.record(first.runMs ?? 0, r.phase);
-  else if (gate && g.code && gate.red(g, r.phase, !!retry)) say(`tests: ${LOST}`);
-  gate?.ends();
-  return { ...g, ran: true, counts: gate ? { ran: 1, cached: 0 } : null, label: null, retried, retry, said };
+  try {
+    gate?.starts();
+    printTee(`${title}: ${commandText(withPipefail(cmd))}`);
+    const R = c.merge.retry, watch = R.timeouts && R.whole ? new OutputWatch(timeoutRegex(R)) : null;
+    const first = await gateTests(c, W, cmd, watch ? { ...r, capture: (l) => watch.push(l) } : r, o);
+    const { g, retried, retry } = first.code !== 0 && !first.timedOut && !first.outOfMemory ? await retryWhole(c, W, cmd, r, o, first, watch, gate?.expectedMs ?? null, say) : { g: first, retried: [], retry: null };
+    if (g.outOfMemory) say(`tests: did not finish: out of memory — ${(g.outOfMemory = `the test command ${g.outOfMemory}`)}`);
+    // Green only on retry: not recorded (a command must pass the first time to be cached).
+    if (gate && g.code === 0 && !g.timedOut && !retry) gate.record(first.runMs ?? 0, r.phase);
+    else if (gate && g.code && gate.red(g, r.phase, !!retry)) say(`tests: ${LOST}`);
+    return { ...g, ran: true, counts: gate ? { ran: 1, cached: 0 } : null, label: null, retried, retry, said };
+  } finally {
+    gate?.ends();
+  }
 }
 
 /** `final`: see neededHere. */
@@ -657,10 +706,13 @@ export function mainWas(branch: string, reds: RedTest[], units: { step: string; 
  * patterns of `deps` or a step's inputs ask for is the batch's.
  */
 export async function quickTests(c: Config, W: string, steps: TestStep[], base: string, o: { timeoutSec: number; heavy: boolean; progress?: Progress; not: string }): Promise<void> {
-  const planner = new Planner(c, W), { units, rest } = quickUnits(planner, steps, changedNames(W, base)), later = `the merge worker runs what else is due${rest ? ` (${rest} now)` : ""}`;
+  const planner = new Planner(c, W), { units, rest, long } = quickUnits(planner, steps, changedNames(W, base)), later = `the merge worker runs what else is due${rest ? ` (${rest} now)` : ""}`;
   if (!units.length) return void console.log(`Quick tests: none to run for its own changes; ${later}`);
   console.log(`== Quick tests: ${units.length} tied to its own changes by imports or learned dependencies; ${later}`);
-  const { g } = await gateUnits(c, planner, steps, units, { phase: "pre", base, timeoutSec: o.timeoutSec }, { heavy: o.heavy, progress: o.progress, phase: "tests-quick" });
+  if (long.length) console.log(`   left to the merge worker, as ${long.length === 1 ? "it" : "they"} may take longer in this worktree than those tests: ${long.length} ${long.length === 1 ? "step" : "steps"} without "files" (${someFiles(long)})`);
+  const { g } = await gateUnits(c, planner, steps, units, { phase: "pre", base, timeoutSec: o.timeoutSec }, { heavy: o.heavy, progress: o.progress, phase: "tests-quick" }).catch((e) => {
+    throw e instanceof NoRoomError ? new VixError(`${e.message} — ${o.not}: hand it over again once there is room (${FREES})`, e.code) : e;
+  });
   if (g?.timedOut) throw new VixError(`Tests timed out after ${fmtLimit(o.timeoutSec)}${notEnded(g.unended)} — ${o.not}`, TEST_TIMEOUT_EXIT);
   if (g?.code && g.outOfMemory && !g.failed?.length) throw new VixError(`${NO_MEMORY} — ${g.outOfMemory} — ${o.not}`, g.code);
   if (g?.code) throw new VixError(`Tests failed (exit ${g.code})${g.failed?.length ? `: ${someFiles(g.failed.map((u) => u.unit || `step ${u.step}`))}${mainWas(c.branch, readVerify(c).red, g.failed)}` : ""} — ${o.not}`, g.code);

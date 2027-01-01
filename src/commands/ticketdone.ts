@@ -1,6 +1,6 @@
 // The steps of `vixtab ticket done`, which `ticket finish` runs after its merge. Only a legacy board's done pushes to main:
 // it loads the merge code (mainline.ts) then.
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ANSWER_PLACEHOLDER, STATUS } from "../core/board.ts";
 import { commitOnBoard, isLegacy, ticketFile, writeStatusIn } from "../core/boardstore.ts";
@@ -9,9 +9,10 @@ import { type Config, branchOf, claimDir, mainRef } from "../core/config.ts";
 import { emitEvent } from "../core/events.ts";
 import { forgetAll, readOutcome, readRuns } from "../core/handover.ts";
 import { ConflictError } from "../core/maingit.ts";
+import { ownLack } from "../core/room.ts";
 import { NETWORK_EXIT, git, gitOk, gitRemote, refAt, remoteFailure, unreachable } from "../core/run.ts";
 import { type Leftover, isWorktree, removeWorktree } from "../core/ticketwt.ts";
-import { VixError, fail, native, nowIso, today } from "../core/util.ts";
+import { VixError, fail, native, nowIso, today, writeAtomic } from "../core/util.ts";
 
 export function requireAnswer(c: Config, id: string, W: string): void {
   const tf = ticketFile(c, id, W);
@@ -19,11 +20,12 @@ export function requireAnswer(c: Config, id: string, W: string): void {
     fail(`## Answer in the ticket is still empty — write commits, tests and notes in ${native(tf)}${isLegacy(c) ? ", commit" : ""}, then run done`, 2);
 }
 
-/** A failed merge (or push of done) as a failed event (with `more`'s fields), then the error goes on. */
-export async function reportingFailure<T>(c: Config, id: string, step: string, run: () => Promise<T>, more: () => Record<string, unknown> = () => ({})): Promise<T> {
+/** A failed merge (or push of done) as a failed event (with `more`'s fields), then the error goes on. again: the caller does it once more after such an error, so nothing has failed yet. */
+export async function reportingFailure<T>(c: Config, id: string, step: string, run: () => Promise<T>, more: () => Record<string, unknown> = () => ({}), again: (e: unknown) => boolean = () => false): Promise<T> {
   try {
     return await run();
   } catch (e) {
+    if (again(e)) throw e;
     const message = e instanceof Error ? e.message : String(e);
     const code = e instanceof VixError ? e.code : 1;
     const reason = /^Rebase conflict/.test(message)
@@ -75,10 +77,12 @@ export async function doneTicket(c: Config, id: string, W: string, pushedBranch?
       console.log(`--force: ${id} is marked done without a push; branch ${branch} is kept${missing ? ` (${missing.length} commit(s) not on ${mainRef(c)})` : ` (${mainRef(c)} could not be fetched)`}.`);
     }
   }
+  /** The merge worker waits for room and does it all once more. */
+  const waits = (e: unknown) => leaveBusy && !!ownLack(e, c.home);
   const line = `${STATUS.done(who)} — session **${who}**${notMerged} (${today()})`;
   // Private board (or nothing to push): ✅ DONE, and the session's Answer still uncommitted there, under the "board" lock only.
   // The code is already on main (checked above), so done never waits in line behind the merges for a push that does nothing.
-  if (notMerged || !legacy) await reportingFailure(c, id, "done", () => commitOnBoard(c, `tickets: ${id} done`, statusEdit(c, id, STATUS.done(who), line)));
+  if (notMerged || !legacy) await reportingFailure(c, id, "done", () => commitOnBoard(c, `tickets: ${id} done`, statusEdit(c, id, STATUS.done(who), line)), undefined, waits);
   else {
     // Legacy board: the status cells ride on the worktree branch, written after its rebase, pushed under the merge lock.
     const { pushStatus } = await import("../core/mainline.ts");
@@ -88,8 +92,7 @@ export async function doneTicket(c: Config, id: string, W: string, pushedBranch?
         if (!files.length) return;
         gitOk(W, "add", "--", ...files);
         git(W, "commit", "-q", "-m", `tickets: ${id} done`);
-      }),
-    );
+      }), undefined, waits);
   }
   // The done marker is written LAST, once the worktree is gone (or its removal failed): `vixtab wait` reports "done" from it
   // and the orchestrator then closes this session's tab, so nothing may still be running here at that point. The done
@@ -100,7 +103,7 @@ export async function doneTicket(c: Config, id: string, W: string, pushedBranch?
     leftover = await removeWorktree(c, W, id, !pushedBranch && !!notMerged, undefined, leaveBusy);
     if (readOutcome(c, id) || readRuns(c).some((r) => [...r.tickets, ...(r.hid ?? [])].includes(id))) await forgetAll(c, id);
   } finally {
-    writeFileSync(join(claimDir(c, id), "done"), nowIso() + "\n");
+    writeAtomic(join(claimDir(c, id), "done"), nowIso() + "\n"); // whole or not there: it is what says that all this was done
     emitEvent(c, "done", id, { session: who, ...(leftover ? { leftover } : {}) });
   }
 }

@@ -11,6 +11,7 @@ import { ANSWER_PLACEHOLDER } from "../src/core/board.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { readEvents } from "../src/core/events.ts";
 import { type Out, concurrent, e2e, inOrder, q, slash } from "./e2e.ts";
+import { printed } from "./printed.ts";
 
 const { root, sh, git, vt, repo } = e2e("vixtab-mergegate-", {
   set: (root) => ({
@@ -195,7 +196,7 @@ describe("merge.gateWorktree: the tests run in <home>/wt-merge at the commit tha
     const l = await vt(p.P, "worktree", "list");
     expect(l.code).toBe(0);
     expect(l.out).toMatch(/wt-merge .*keep: the gate worktree of the merges/);
-    const json = JSON.parse((await vt(p.P, "worktree", "list", "--json")).out);
+    const json = printed(await vt(p.P, "worktree", "list", "--json"));
     expect(json.worktrees.find((w: any) => key(w.folder) === key(p.G))).toMatchObject({ id: null, leftover: false });
     const dry = await vt(p.P, "worktree", "prune", "--build", "--dry-run");
     expect(dry.code).toBe(0);
@@ -208,7 +209,7 @@ import { gateWorktreeCheck } from ${JSON.stringify(slash(join(import.meta.dir, "
 console.log(JSON.stringify(gateWorktreeCheck(loadConfig(), true)));`;
     const d = await sh([process.execPath, "-e", code], p.P);
     expect(d.code).toBe(0);
-    const check = JSON.parse(d.out);
+    const check = printed(d);
     expect(check.status).toBe("OK");
     expect(check.detail).toMatch(/wt-merge: .*target .*, last used .* ago by T-003 at [0-9a-f]{10}, setup .* ago/);
   });

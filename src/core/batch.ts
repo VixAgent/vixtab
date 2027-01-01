@@ -12,6 +12,8 @@
 // pushed. Red says nothing about a ticket, as the checkout lacks what git ignores: each ticket of the batch is tested in its own worktree, one
 // at a time, and that alone decides. When it lets all of them pass, nobody explains the red, and the gate worktree has a pause (checkout.ts).
 // A ticket whose red may be main's, where only the verification of main can say so, waits for that answer in its place while the others go on (waitForMain).
+// A run that met a full drive (room.ts) says nothing: no ticket is looked for or comes back, all keep their places, and the next round begins once there is room. When there was
+// room enough, its tickets are tested alone after all others: the one that fills the drive alone comes back (metFull).
 // The process may be killed at any point: until a ticket is decided its record stays, and the push note says what was on its way.
 // It is of one config and one build of VixTab: when one of them is another before a round starts, or before the first test of a round while that waits for
 // its slot, a new worker goes on (longrun.ts). Not later in a round, and not while nobody knows whether a push arrived.
@@ -29,13 +31,13 @@ import {
   type HandOver, type Outcome, type PushNote, type ReturnReason, type Returned, abandoned, announcePush, clearPush, decide, dropRun, handoverDir, hidIn, keepCommits, keepRun, leftThere, madeText, notHidIn, outputOf, pending, readHandOver, readPush, readRuns,
   sameHandOver, sweep, testedAt, workWaits, workerLog,
 } from "./handover.ts";
-import { type CpuClaim, type HeavyRelease, type SlotWork, heavyPollMs, takeHeavySlot } from "./heavy.ts";
+import { type CpuClaim, type HeavyRelease, type SlotWork, heavyPollMs, othersOn, takeHeavySlot } from "./heavy.ts";
 import type { LongRun } from "./longrun.ts";
 import { madeEnds } from "./made.ts";
 import { MERGE_LOCK, isBefore, locksOf, mainAt } from "./maingit.ts";
 import {
-  type FailedUnit, type GateResult, type MergeCache, NO_MEMORY, type Planned, TEST_TIMEOUT_EXIT, type TestRun, type UnitsAnswer, askUnits, changedNames, dirtReason, dueIn, notEnded, boxWork, fetchMainShared, gateRun, gateTests, mainWas, mergeTestsOf, newTimings, plannedSteps, testsWork, runUnits, sameRunPreview,
-  rebaseLoses, selectionOf, timingSeconds, timingsLine, worktreeDirt,
+  type FailedUnit, type GateResult, type MergeCache, NO_MEMORY, type Planned, TEST_TIMEOUT_EXIT, type TestRun, type UnitsAnswer, askUnits, changedNames, changesIn, dirtReason, dueIn, notEnded, boxWork, fetchMainShared, gateRun, gateTests, mainWas, mergeTestsOf, newTimings, plannedSteps, testsWork, runUnits, sameRunPreview,
+  rebaseLoses, selectionOf, takeBack, timingSeconds, timingsLine, worktreeDirt,
 } from "./mainline.ts";
 import { medianFinalMs, medianPreMs, recordLockedRun } from "./mergehistory.ts";
 import { MERGE_NUMBER, privateEnv, readPrivateEnv } from "./ports.ts";
@@ -44,6 +46,7 @@ import { type Progress, type ProgressRecord, errorLine, progress } from "./progr
 import { type OnInputs, onLater, runInputs, sameInputs } from "./redkey.ts";
 import { type KnownRun, type RedUnit, type SameRun, aboutOf, apartIn, apartLike, byRun, idOf, judgeRun, only, runKey, togetherText, unitsOfRun } from "./redrun.ts";
 import { NO_NAME, addRetry, loadOf, recordFlaky, retryRecord } from "./retry.ts";
+import { NoRoomError, RoomWatch, batchTook, enoughText, type Lack, goesOn, hadEnough, inRow, lackLine, lackOf, mayHave, noRoomText, ownLack, pauseAfter, readLack, readTook, spaceOf, triesNow, writeLack, writesTo } from "./room.ts";
 import { resetKeep } from "./gitleft.ts";
 import { NETWORK_EXIT, git, gitOk, gitRemoteOk, headBranch, refAt, shellCommand, teeOutput } from "./run.ts";
 import { type Selection, selectionLabel, selectionSummary } from "./select.ts";
@@ -67,6 +70,31 @@ function onBranch(c: Config, h: HandOver): string {
   if (why) console.log(`${h.id}:${why}`);
   return why;
 }
+/** Where git has stopped half way in a worktree and somebody has worked there meanwhile: what its session has to do. For as long as this worker lives, and that worktree is not clean. */
+const mixed = new Map<string, string>();
+/** dirtReason, and what it comes from. */
+function dirtOf(W: string): string | null {
+  const why = dirtReason(W), more = mixed.get(W);
+  if (!why) mixed.delete(W);
+  return why && more ? `${why}: ${more}` : why;
+}
+/** The same after a git that could not go on there, with all that it has left half done (takeBack). "": done, or it is not VixTab's to do (mixed). */
+function backOnBranch(c: Config, { h, other, left }: HalfDone): string {
+  keepCommits(c, h);
+  const { why = "", theirs } = takeBack(h.worktree, h.branch, other, left);
+  if (theirs) {
+    mixed.set(h.worktree, theirs);
+    console.log(`${h.id}: ${native(h.worktree)}: ${theirs}`);
+  }
+  return why;
+}
+/** Git could not bring the worktree of ticket h, where nothing was changed, to commit `other` or back. What it has left half done there goes, or it is kept in mind until there is room for that (mergeWork). */
+function halfDone(c: Config, half: HalfDone[], h: HandOver, other: string): void {
+  const x = { h, other, left: changesIn(h.worktree) };
+  if (backOnBranch(c, x)) half.push({ ...x, left: changesIn(h.worktree) });
+}
+/** `e` is about a drive without room, also when only a file of VixTab's own could not be written: nobody has to do anything, and it is done once there is some. */
+const lackIn = (c: Config, e: unknown): NoRoomError | null => (e instanceof NoRoomError ? e : ownLack(e, c.home));
 /** Nothing that goes wrong with telling one ticket's session stops the others. */
 async function tell(after: AfterMerge, h: HandOver, o: Returned): Promise<void> {
   try {
@@ -81,10 +109,14 @@ type RedRun = { what: What; text: string; last: string; ms: number; final: boole
 /**
  * What one round leaves for the next ones. of: the tickets one of which made a run red as a whole, where the project says that its tests pass in the
  * gate worktree: none of the others joins them until it is found, halving them each time. own: tickets whose tests run in their own worktree next,
- * why, and the red run they had there. onMain: the tests that main has red without any ticket, each at its commit (seen). waits: the ticket whose
- * round stood in the machine's line for a slot, since when: a round that takes its place keeps that place, that of a new worker too. asked: AsksMain.
+ * why, and the red run they had there (room: a batch with it has filled a drive on which there was room enough, or may have been: it comes after the others; again: it did so alone too, 1 time that may have been somebody else's
+ * doing; met: it did so alone while nobody knows how much a batch takes, so those that did not yet come before it). lack: the drive that all wait for, or were waiting for before this round. onMain: the tests that main has red without any ticket, each at its commit (seen). waits: the ticket whose
+ * round stood in the machine's line for a slot, since when: a round that takes its place keeps that place, that of a new worker too. asked: AsksMain. half: the tickets in whose
+ * worktree git has left something half done that could not be taken back yet, and what (halfDone).
  */
-type Suspects = { of: HandOver[]; own: { h: HandOver; why: string; red?: RedRun }[]; onMain: RedTest[]; waits?: { h: HandOver; since: number }; mainRuns: { on: string; said: Map<string, UnitsAnswer> }; asked: AsksMain[] };
+type Suspects = { of: HandOver[]; own: { h: HandOver; why: string; red?: RedRun; room?: { again?: true; met?: true } }[]; lack: Lack | null; onMain: RedTest[]; waits?: { h: HandOver; since: number }; mainRuns: { on: string; said: Map<string, UnitsAnswer> }; asked: AsksMain[]; half: HalfDone[] };
+/** On the way of ticket h's own worktree to commit `other`, or back from there, git has left this (changesIn). */
+type HalfDone = { h: HandOver; other: string; left: string[] };
 /**
  * A ticket that has asked the verification what main is (waitForMain), of commit `on`: whether what is listed as red is red there still (listed), and what these runs say there (runKey).
  * waits: it has no answer yet, and is in no round. pid: the verification that was started for it; gone: none ran when it was looked for last, that one neither.
@@ -159,6 +191,8 @@ class Round {
   private first: HandOver;
   private stop = new AbortController();
   private vars: Record<string, string> = {};
+  /** The drives it writes to, from its start: what a batch takes of them, and whether git or VixTab itself failed for want of room. */
+  private room!: RoomWatch;
   constructor(private c: Config, private turn: Turn, private p: Progress, private after: AfterMerge, private suspects: Suspects, private worker: LongRun) {
     this.gate = turn.gate;
     this.hs = turn.hs; // the tickets in it now
@@ -294,6 +328,7 @@ class Round {
   /** Still handed over as it was when this round took it, and wanted by whoever handed it over. */
   private wanted = (h: HandOver) => !abandoned(h) && sameHandOver(h, readHandOver(this.c, h.id));
   private async back(h: HandOver, reason: ReturnReason, code: number, message: string, more: Partial<Extract<Outcome, { result: "returned" }>> = {}): Promise<void> {
+    if (reason === "error") this.noRoom(message); // git could not write: nobody's fault
     this.did = true;
     const c = this.c, o = { v: 1 as const, id: h.id, head: h.head, at: nowIso(), result: "returned" as const, reason, code, message, timings: timingsLine({ ...this.t, total: Date.now() - Date.parse(h.at) }), ...more };
     if (!this.gate) o.message += this.restore();
@@ -311,13 +346,22 @@ class Round {
   /**
    * The ticket's own worktree back on its branch: whenever no test runs in it, as its session may go on working there. For its message: what is in the way.
    */
-  private restore(): string {
+  private restore(clean?: true): string {
     const { c, first } = this, { worktree: W, branch } = first;
-    if (this.gate || !this.there || !isWorktree(c, W) || headBranch(W) === branch) return "";
-    const why = onBranch(c, first);
+    if (this.gate || !this.there || !isWorktree(c, W) || headBranch(W) === branch || this.suspects.half.some((x) => x.h.worktree === W)) return "";
+    const why = this.goBack(first, this.full, clean);
     this.there = !!why;
     return why;
   }
+  /** onBranch. full: a drive was, so git may stop in the middle of that. clean: nothing is changed there. */
+  private goBack(h: HandOver, full: boolean, clean = full && !changesIn(h.worktree).length): string {
+    const other = refAt(h.worktree, "HEAD"), why = onBranch(this.c, h);
+    if (why && clean) this.halfDone(h, other);
+    return why;
+  }
+  /** A round of it has met a full drive. */
+  private full = false;
+  private halfDone = (h: HandOver, other: string) => halfDone(this.c, this.suspects.half, h, other);
   /** What main, or a commit of the ticket, has as a file and git ignores in the ticket's own worktree: what was there when it was built, and what its tests have made since, which may be overwritten. */
   private inWay: string[] = [];
   private made = new Set<string>();
@@ -328,7 +372,8 @@ class Round {
   }
 
   async run(): Promise<void> {
-    const wanted = setInterval(() => void (this.hs.some(this.wanted) || this.stop.abort()), 1000), inside = this.first.how.inside ?? {};
+    this.room = new RoomWatch(writesTo(this.c, this.dir), { took: readTook(this.c), batch: true, others: othersOn });
+    const wanted = setInterval(() => this.hs.some(this.wanted) || this.stop.abort(), 1000), inside = this.first.how.inside ?? {};
     Object.assign(process.env, inside);
     this.t.waitLock = Math.max(0, (this.began = Date.now()) - Date.parse(this.first.at));
     try {
@@ -336,11 +381,13 @@ class Round {
       await this.rounds();
     } catch (e) {
       if (e === GONE) return;
+      if (!readPush(this.c)) await this.metFull(e);
       if (e instanceof Unusable) return this.toOwn(this.hs, message(e));
       if (isNetwork(e) || readPush(this.c)) throw e;
       for (const h of [...this.hs]) await this.back(h, "error", e instanceof VixError ? e.code : 1, message(e));
     } finally {
       clearInterval(wanted);
+      this.room.end();
       for (const k in inside) delete process.env[k];
       this.slot?.();
       this.unlock();
@@ -348,6 +395,53 @@ class Round {
       else this.restore();
       if (this.toVerify) await this.verify();
     }
+  }
+  /** The ticket of this round is tested alone, as one with which a drive was filled though there was room enough. */
+  private get alone() {
+    return this.gate ? undefined : this.suspects.own.find((o) => o.room && sameHandOver(o.h, this.first))?.room;
+  }
+  /**
+   * noRoom, and what follows for the tickets: nothing, unless there was room enough (hadEnough). Then they are tested alone, after all others, where main is not asked. One that fills the
+   * drive alone, in a run of its tests or when git puts it on main, comes back; when that may have been somebody else's doing (a heavy run of others beside it there, a git that was refused for a moment, main's
+   * run that could not tell), the 2nd time. While nothing is known of what a batch takes (mayHave), it keeps its place, behind those that were not tested alone yet; when all were, they wait for twice as much.
+   */
+  private async metFull(e: unknown): Promise<void> {
+    try {
+      this.noRoom(e);
+    } catch (x) {
+      if (!(x instanceof NoRoomError)) throw x;
+      const { c, first: h, suspects, alone } = this, took = readTook(c), { room } = x, sure = hadEnough(room, took), maybe = !sure && mayHave(room, took, !!alone || inRow(room, suspects.lack));
+      if (alone && maybe) {
+        alone.met = true;
+        const all = suspects.own.flatMap((o) => o.room ?? []);
+        if (all.every((r) => r.met)) for (const r of all) r.met = undefined;
+        else room.next = true;
+      } else if (maybe) room.next = true;
+      if (!sure && (alone || !maybe)) throw x;
+      const { drive, doubt, beside, git, main } = room, had = enoughText(room, took), here = !!x.where && samePath(x.where, this.dir);
+      if (!alone) {
+        const met = (k: HandOver) => !!x.where && !git && !main && this.runOf.some((r) => sameHandOver(r, k));
+        const why = (k: HandOver) => (doubt ? `${c.branch} could not say what it has red without it, as ${noRoomText(room)}` : `${drive} was full${met(k) ? " with it" : ""}, ${sure ? "though there was room enough" : "and it is not known yet how much a batch takes"}`);
+        console.log(`   ${this.ids}: next alone, after the others — ${doubt ? `${c.branch} says nothing in such a run` : had}`);
+        for (const k of this.hs) suspects.own = [...suspects.own.filter((o) => !sameHandOver(o.h, k)), { ...suspects.own.find((o) => sameHandOver(o.h, k)), h: k, why: why(k), room: {} }];
+      } else if ((!here || beside || git || main) && !alone.again) {
+        alone.again = true;
+        console.log(`   ${h.id}: once more — ${!here ? `neither git, on its way to ${c.branch}, nor a run of its tests met it` : beside ? `a heavy run of somebody else was beside it on ${drive}` : git ? `${drive} may have been full for a moment only` : `that was ${c.branch}'s own run`}`);
+      } else {
+        const others = beside ? `, as the time before; a heavy run of somebody else was beside it on ${drive}: hand it over again when there is none` : main ? `, as the time before, in ${c.branch}'s own run` : here && !git ? ": it takes all there is" : ", as the time before";
+        await this.back(h, "no-room", x.code, `${message(x)}. It was tested alone, and ${had}${others}. NOT pushed to ${c.branch}: let it take less, or free more, and hand it over again`);
+        room.found = true;
+      }
+      throw x;
+    }
+  }
+  /** The ticket's own worktree, while git puts it on main there: what fails is about that. */
+  private at = "";
+  /** Throws when `e` is about a full drive (RoomWatch.failed): no ticket is at fault. */
+  private noRoom(e: unknown): void {
+    const full = this.room.failed(e, "The merge did not finish", this.at);
+    this.full ||= !!full;
+    if (full) throw full;
   }
   private verify = () => startVerify(this.c).catch((e) => console.log(`Warning: ${this.c.branch} is not verified in the background: ${errorLine(e)}`));
   private passKey = (b: Batch, run: SameRun, k = b.cars.length) => [runKey(run), b.main, ...b.cars.slice(0, k).map((x) => x.h.head)].join(" ");
@@ -374,6 +468,7 @@ class Round {
       this.p.phase("rebase", { quiet: true });
       fetchMainShared(c, c.repo, notPushed);
       const main = mainAt(c), b = await this.build(main);
+      this.at = "";
       if (!b) continue;
       if (b.end !== this.tested) {
         if (!(await this.setUp(b))) continue;
@@ -396,12 +491,13 @@ class Round {
           continue;
         }
         if (!this.gate) {
-          const why = refAt(this.dir, "HEAD") !== b.end ? "a commit that was not tested" : dirtReason(this.dir);
+          const why = refAt(this.dir, "HEAD") !== b.end ? "a commit that was not tested" : dirtOf(this.dir);
           if (why) {
             await this.back(this.first, "error", 1, `${native(this.dir)} changed while its tests ran (${why}) — NOT pushed to ${c.branch}`);
             continue;
           }
-          this.restore();
+          const left = this.restore(true);
+          if (left) this.noRoom(left.trim());
         }
         this.passed = { b, s: this.selection(b) };
         this.tested = b.end;
@@ -454,6 +550,7 @@ class Round {
       },
     });
     this.suspects.waits = undefined;
+    this.room.begins();
     this.t.waitSlot = (this.t.waitSlot ?? 0) + Date.now() - t0;
     const { slot, cpus, declared, used } = this.slot;
     if (declared || used) this.say(`   heavy slot ${slot}: ${cpus} CPUs${declared ? " (VIXTAB_HEAVY_CPUS)" : ", what its steps used before"}`);
@@ -478,19 +575,28 @@ class Round {
   /** The batch in the worktree it is tested in; null: a ticket went back meanwhile, or nothing is left of it. */
   private async build(main: string): Promise<Batch | null> {
     const { c, gate, dir: D } = this, h = this.hs[0];
+    this.at = gate ? "" : D;
     if (gate) {
       await this.prepared(main, false);
     } else {
       // Its branch is what was handed over, with nothing beside it.
       const at = existsSync(D) ? refAt(D, `refs/heads/${h.branch}`) : "";
-      const moved = !at ? `no worktree ${native(D)}` : at !== h.head ? `branch ${h.branch} moved after it was handed over (${short(h.head)} → ${short(at)})` : dirtReason(D);
+      const moved = !at ? `no worktree ${native(D)}` : at !== h.head ? `branch ${h.branch} moved after it was handed over (${short(h.head)} → ${short(at)})` : dirtOf(D);
       this.inWay = moved ? [] : ignoredInTheWay(D, main, h.head).filter((f) => !this.made.has(f));
       const why = moved ?? rebaseLoses(c, D, main, h.head, this.inWay);
       if (why) return await this.back(h, "error", 1, `${why} — NOT pushed to ${c.branch}: merge it again`), null;
       keepCommits(c, h);
     }
     this.planned = null;
-    const b = buildBatch(c, D, main, this.hs), known = this.hs.length;
+    const known = this.hs.length;
+    let b: Batch;
+    try {
+      this.there = !gate;
+      b = buildBatch(c, D, main, this.hs);
+    } catch (e) {
+      if (!gate) this.halfDone(h, main);
+      throw e;
+    }
     if (!gate) this.putThere(b.end);
     for (const x of b.failed) await this.back(x.h, "error", 1, `${x.text}\nNOT pushed to ${c.branch}.`);
     for (const x of b.conflicts) if (x.on === "main") await this.back(x.h, "conflict", 4, conflictText(c, x), { files: x.files, with: x.with });
@@ -545,10 +651,11 @@ class Round {
   /** The gate worktree at `sha`. One that cannot be made is no error of the tickets, unless the project says that they are tested there. */
   private async prepared(sha: string, setup: boolean | "always" = true): Promise<GatePrep> {
     try {
-      const p = await prepareGateWorktree(this.c, sha, { timeoutSec: this.timeoutSec, by: this.ids, progress: this.p, env: this.vars, setup });
+      const p = await prepareGateWorktree(this.c, sha, { timeoutSec: this.timeoutSec, by: this.ids, progress: this.p, env: this.vars, setup, main: sha === mainAt(this.c) });
       this.prep = { setup: p.setup?.ms ?? this.prep.setup, cold: this.prep.cold || p.created || !!p.setup?.fresh };
       return p;
     } catch (e) {
+      this.noRoom(e);
       throw this.asks ? new Unusable(`the gate worktree cannot be used: ${errorLine(e)}`) : e;
     }
   }
@@ -577,10 +684,13 @@ class Round {
     const since = was?.s && was.b.main !== b.main ? { pre: was.s, main: was.b.main, changed: ends(was.b) !== ends(b) } : undefined;
     return selectionOf(this.c, this.dir, b.main, { full: this.how.full, since });
   }
+  /** The tickets that the last run was made with. */
+  private runOf: HandOver[] = [];
   /** The run of the first `n` tickets of batch b, which are checked out. */
   private testRun(b: Batch, n = b.cars.length): TestRun {
+    this.runOf = b.cars.slice(0, n).map((k) => k.h);
     return {
-      phase: this.lock ? "locked" : "pre", base: b.main, timeoutSec: this.timeoutSec, selection: this.selection(b), signal: this.stop.signal, vars: this.vars, mainRed: this.redOn(b.main),
+      phase: this.lock ? "locked" : "pre", base: b.main, timeoutSec: this.timeoutSec, selection: this.selection(b), signal: this.stop.signal, vars: this.vars, mainRed: this.redOn(b.main), main: !n,
       ...(this.tested ? { tested: this.tested } : {}), ...(this.gate ? { worktree: this.dir } : {}), ...(b.cars.length > 1 ? { train: b.cars.slice(0, n).map((k) => k.h.id) } : {}),
     };
   }
@@ -1011,7 +1121,7 @@ class Round {
     if (cache?.kind !== "steps" || !xs.every((u) => u.apart || this.wasRed(b.main, u)) || whereTests(c, whatOf(c, this.first)).state === "own") return false;
     this.p.phase("tests-find", { quiet: true, detail: `${xs.map(nameOf).join(", ").slice(0, 200)} on ${c.branch}` });
     try {
-      const { vars } = await privateEnv(c, { ticket: "merge", n: MERGE_NUMBER, W: G }), { setup } = await prepareGateWorktree(c, b.main, { timeoutSec, by: this.ids, progress: this.p, env: vars });
+      const { vars } = await privateEnv(c, { ticket: "merge", n: MERGE_NUMBER, W: G }), { setup } = await prepareGateWorktree(c, b.main, { timeoutSec, main: true, by: this.ids, progress: this.p, env: vars });
       if (setup?.code || setup?.timedOut) return console.log(`   ${this.setupFails({ ...setup, last: ending(setup.last) })} in the gate worktree, on ${c.branch} ${short(b.main)}: it cannot be asked`), false;
       const red = await runUnits(c, G, cache.steps, xs, { ...this.testRun(b, 0), worktree: G, vars }, { heavy: this.heavy, held: this.slot, progress: this.p, phase: "tests-find", counts: this.clean });
       if (this.stop.signal.aborted) throw GONE;
@@ -1024,7 +1134,8 @@ class Round {
       await closeFixed(c, G);
       return same.length > 0;
     } catch (e) {
-      if (e === GONE) throw e;
+      // Where waiting is no answer (hadEnough) main says nothing, and the ticket is judged by its own red: main's run would end in the same way each time.
+      if (e === GONE || (e instanceof NoRoomError && !hadEnough(e.room, readTook(c)))) throw e;
       return console.log(`   ${c.branch} cannot be asked in the gate worktree: ${errorLine(e)}`), false;
     } finally {
       gateRunEnded(c);
@@ -1040,7 +1151,7 @@ class Round {
     const { c } = this, cache = this.tests.cache;
     if (cache?.kind !== "steps") return null;
     for (const h of hs) {
-      const red = await this.inOwn(h, sha, xs.map(nameOf).join(", "), (W) => runUnits(c, W, cache.steps, xs, { ...this.testRun(b, 1), worktree: W, vars: readPrivateEnv(W) }, { heavy: this.heavy, held: this.slot, progress: this.p, phase: "tests-find" }));
+      const red = await this.inOwn(h, sha, xs.map(nameOf).join(", "), (W) => runUnits(c, W, cache.steps, xs, { ...this.testRun(b, 1), main: sha === b.main, worktree: W, vars: readPrivateEnv(W) }, { heavy: this.heavy, held: this.slot, progress: this.p, phase: "tests-find" }));
       if (!red) continue;
       console.log(`   ${short(sha)} in ${h.id}'s own worktree: ${xs.map((x) => `${nameOf(x)} ${red.some((r) => idOf(r) === idOf(x)) ? "red" : "green"}`).join(", ")}`);
       return { red, h };
@@ -1053,14 +1164,18 @@ class Round {
     if (!isWorktree(c, W) || !(headBranch(W) === h.branch || (leftThere(c, h) && !onBranch(c, h))) || dirtReason(W)) return null;
     this.p.phase("tests-find", { quiet: true, detail: `${what.slice(0, 200)} in ${h.id}'s own worktree` });
     testedAt(c, h.id, sha);
-    if (git(W, "checkout", "-q", "--no-overwrite-ignore", "--detach", sha).code) return null; // a file of its session, that git ignores and that commit has, is in the way
+    if (git(W, "checkout", "-q", "--no-overwrite-ignore", "--detach", sha).code) return this.halfDone(h, sha), null; // a file of its session, that git ignores and that commit has, is in the way
+    let full = false;
     try {
       if (worktreeDirt(W).changed.length) return await resetKeep(W, sha, h.head), null; // Windows: git leaves a file as it was that somebody holds open, and reports no error
       const out = await run(W);
       if (this.stop.signal.aborted) throw GONE;
       return refAt(W, "HEAD") === sha ? out : null;
+    } catch (e) {
+      full = e instanceof NoRoomError;
+      throw e;
     } finally {
-      onBranch(c, h);
+      this.goBack(h, full);
       this.t.find = (this.t.find ?? 0) + Date.now() - t0;
     }
   }
@@ -1086,8 +1201,9 @@ class Round {
     try {
       copyFileSync(this.log, log);
     } catch {} // the message names what is red
+    const full = this.suspects.own.find((o) => o.room && sameHandOver(o.h, h));
     const reason: ReturnReason = whole?.timedOut ? "timeout" : whole?.outOfMemory ? "out-of-memory" : whole?.what === "setup" ? "error" : "tests-failed";
-    await this.back(h, reason, whole?.timedOut ? TEST_TIMEOUT_EXIT : red.code || 1, `${why} — NOT pushed to ${c.branch}. Output: ${native(log)}`, {
+    await this.back(h, reason, whole?.timedOut ? TEST_TIMEOUT_EXIT : red.code || 1, `${why}${full ? `; tested alone: ${full.why}` : ""} — NOT pushed to ${c.branch}. Output: ${native(log)}`, {
       ...(whole ? {} : { files: (red as { units: FailedUnit[] }).units.filter((u) => u.unit).map((u) => u.unit) }), with: b.cars.slice(0, i).map((k) => ({ commit: k.end, ticket: k.h.id })), log,
     });
   }
@@ -1117,6 +1233,7 @@ class Round {
     }
     t.push = Date.now() - t0;
     this.passedAlone();
+    if (this.runs) batchTook(c, this.room.took());
     t.total = Date.now() - Date.parse(this.first.at);
     if (this.lock) recordLockedRun(c, { at: nowIso(), holdMs: Date.now() - this.lockedAt, lockedMs: t.locked, ...(t.pre !== null ? { preMs: t.pre } : {}), ...(t.final !== null ? { finalMs: t.final } : {}) });
     this.unlock();
@@ -1135,7 +1252,7 @@ class Round {
       console.log(`Warning: what its tests say of ${c.branch} was not noted: ${errorLine(e)}`); // the next verification finds it
     }
     if (this.tests.cache?.kind !== "steps") for (const h of hs) if (h.waiter && existsSync(this.log)) copyFileSync(this.log, outputOf(c, h.id));
-    await landed(c, readPush(c)!, this.after, (h) => ({ timings: this.seconds(h), ...this.facts }), [...this.said, timingsLine(t)]);
+    await landed(c, readPush(c)!, this.after, this.suspects.half, (h) => ({ timings: this.seconds(h), ...this.facts }), [...this.said, timingsLine(t)]);
     return true;
   }
 }
@@ -1250,7 +1367,8 @@ function batchOf(c: Config, hs: HandOver[], first: HandOver, s: Suspects, where 
 /** The rounds `hs` make as things are, the next one first; not those that wait for what main says. */
 function turns(c: Config, all: HandOver[], s: Suspects): Turn[] {
   const out: Turn[] = [], where = places(c, s), hs = all.filter((h) => !waitsForMain(s, h));
-  for (let line = [...hs.filter(goesFirst), ...hs.filter((h) => !goesFirst(h))]; line.length; ) {
+  const last = (h: HandOver) => ((r) => (r?.met ? 2 : r ? 1 : 0))(s.own.find((o) => o.room && sameHandOver(o.h, h))?.room);
+  for (let line = [...hs.filter(goesFirst), ...hs.filter((h) => !goesFirst(h))].sort((a, b) => last(a) - last(b)); line.length; ) {
     const left = s.of.filter((h) => line.some((k) => sameHandOver(h, k)) && where(h).state !== "own"), first = line[0], { state, why, from, few } = where(first);
     const halved = left.length && goesFirst(left[0]) === goesFirst(first);
     const together = state === "own" || halved ? [] : batchOf(c, line, first, s, where);
@@ -1269,8 +1387,8 @@ function turns(c: Config, all: HandOver[], s: Suspects): Turn[] {
 class Line {
   private of = new Map<string, Progress>();
   constructor(private c: Config) {}
-  /** `run`: the progress of the batch that runs, null: none does; asks: those that wait for what main says (waitForMain), behind all others, or before them when these wait for that too (`first`: firstOf). */
-  show(turns: Turn[], run: Readonly<ProgressRecord> | null, asks: HandOver[], first?: HandOver): void {
+  /** `run`: the progress of the batch that runs, null: none does; asks: those that wait for what main says (waitForMain), behind all others, or before them when these wait for that too (`first`: firstOf); lack: all wait for room on a drive (lackLine). */
+  show(turns: Turn[], run: Readonly<ProgressRecord> | null, asks: HandOver[], first?: HandOver, lack = ""): void {
     const c = this.c, others = turns.map((t) => t.hs), alone = asks.map((h) => [h]), line = first ? [...alone, ...others] : [...others, ...alone], final = c.merge.final ? (medianFinalMs(c) ?? 0) : 0, own = medianPreMs(c), now = Date.now();
     // Past its estimate nobody knows when it ends.
     const rest = !run || run.expectedMs === null ? 0 : Date.parse(run.phaseStartedAt) + run.expectedMs - now, left = rest > 0 ? rest + (run!.phase === "final" ? 0 : final) : null;
@@ -1282,8 +1400,8 @@ class Line {
           p.phase("wait-batch", { quiet: true, since: h.since });
         }
         p.place(i + 1, line.length);
-        p.detail(asks.includes(h) ? `the verification of ${c.branch} says whether what is red in it is red there too` : first ? `${first.id} goes first: it waits for what ${c.branch} says of its red tests` : hs.length > 1 ? `with ${hs.filter((k) => k !== h).map((k) => k.id).join(", ")}` : "");
-        p.until(left === null || asks.includes(h) || (i && own === null) ? null : now + left + i * ((own ?? 0) + final));
+        p.detail(lack || (asks.includes(h) ? `the verification of ${c.branch} says whether what is red in it is red there too` : first ? `${first.id} goes first: it waits for what ${c.branch} says of its red tests` : hs.length > 1 ? `with ${hs.filter((k) => k !== h).map((k) => k.id).join(", ")}` : ""));
+        p.until(left === null || lack || asks.includes(h) || (i && own === null) ? null : now + left + i * ((own ?? 0) + final));
       }
     for (const [id, p] of this.of) if (!line.flat().some((h) => h.id === id)) {
       p.end();
@@ -1298,27 +1416,44 @@ class Line {
 }
 
 /**
- * What follows the push of one ticket, handed over as `h` and on main as `x`: its branch moved to its commits there, and when nobody waits
- * for it the steps of ticket done. Returns what its session still has to do about it, "" when nothing.
+ * The worktree of ticket h, brought by `move` from commit `other` to its branch, or from there to that; what git says when it cannot, null: it is there. Throws (NoRoomError) when it had no room for that: what it has left half
+ * done is taken back. Not where something was changed before: that is somebody's.
  */
-async function afterPush(c: Config, x: PushNote["tickets"][number], h: HandOver, after: AfterMerge): Promise<string> {
+async function moved(c: Config, h: HandOver, other: string, half: HalfDone[], move: (said: (text: string) => void) => Promise<boolean>): Promise<string | null> {
+  const clean = !changesIn(h.worktree).length, room = new RoomWatch([h.worktree]);
+  let why = "";
+  try {
+    if (await move((text) => (why = text))) return null;
+    const full = room.failed(`git (in ${native(h.worktree)}) failed:\n${why}`, "VixTab cannot write");
+    if (!full) return why;
+    if (clean) halfDone(c, half, h, other);
+    throw full;
+  } finally {
+    room.end();
+  }
+}
+/**
+ * What follows the push of one ticket, handed over as `h` and on main as `x`: its branch moved to its commits there, and when nobody waits
+ * for it the steps of ticket done. Returns what its session still has to do about it, "" when nothing. Throws (NoRoomError) where a drive is full: it is all done again then.
+ */
+async function afterPush(c: Config, x: PushNote["tickets"][number], h: HandOver, after: AfterMerge, half: HalfDone[]): Promise<string> {
   const W = h.worktree, on = `it is on ${c.branch} as handed over (${short(x.head)})`, again = "commit them and hand it over again";
   const there = isWorktree(c, W); // not: gone, or half deleted by a worker that was killed
   if (there) {
     if (headBranch(W) !== h.branch) {
       keepCommits(c, h); // tested in its own worktree: back on its branch
-      const r = git(W, "checkout", "-q", h.branch);
-      if (r.code) return `${on}, but ${native(W)} is still at the commit that was tested (git checkout ${h.branch}): ${(r.err || r.out).trim()}`;
+      const why = await moved(c, h, refAt(W, "HEAD"), half, async (said) => ((r) => (r.code && said((r.err || r.out).trim()), !r.code))(git(W, "checkout", "-q", h.branch)));
+      if (why !== null) return `${on}, but ${native(W)} is still at the commit that was tested (git checkout ${h.branch}): ${why}`;
     }
     const at = refAt(W, `refs/heads/${h.branch}`);
     if (at !== x.head && at !== x.end) return `${on}, but ${h.branch} has commits made after that: hand it over again`;
     // Where nobody waits, the worktree goes next, with all that git ignores in it.
     const lost = at !== x.end && (h.waiter || madeText(c, x.id)) ? ignoredInTheWay(W, x.end) : [];
     if (lost.length) return `${on}, but ${native(W)} has files that git ignores there and that ${c.branch} holds now (${some(lost)}): move them away and hand it over again`;
-    if (at !== x.end && !(await resetKeep(W, at, x.end))) return `${on}, but ${native(W)} has changes in files the merge changed, made after that: ${again}`;
+    if (at !== x.end && (await moved(c, h, x.end, half, (said) => resetKeep(W, at, x.end, said))) !== null) return `${on}, but ${native(W)} has changes in files the merge changed, made after that: ${again}`;
     // Its removal would delete them.
-    const dirt = h.waiter ? null : dirtReason(W);
-    if (dirt) return `${on}, but ${dirt.split(":")[0]}, made after that. ${native(W)} is kept: ${again}, or drop them and run vixtab ticket done ${x.id}`;
+    const dirt = h.waiter ? null : dirtOf(W);
+    if (dirt) return `${on}, but ${mixed.has(W) ? `${dirt};` : `${dirt.split(":")[0]},`} made after that. ${native(W)} is kept: ${again}, or drop them and run vixtab ticket done ${x.id}`;
   } else git(c.repo, "update-ref", `refs/heads/${h.branch}`, x.end, x.head); // only a branch that is as it was handed over
   if (h.waiter) return "";
   if (madeText(c, x.id)) return on;
@@ -1328,15 +1463,16 @@ async function afterPush(c: Config, x: PushNote["tickets"][number], h: HandOver,
     await after.done(x.id, W);
     return "";
   } catch (e) {
+    if (lackIn(c, e)) throw e;
     return `${on}, but it could not be marked done: ${errorLine(e)} — run vixtab ticket done ${x.id}`;
   }
 }
 
 /**
  * Everything after the push of `note`, each step once however often this runs: the tickets' merged events, afterPush, the outcome; then the
- * verification of main. Nothing that goes wrong with one ticket stops the ones after it, or the next worker.
+ * verification of main. Nothing that goes wrong with one ticket stops the ones after it, or the next worker; but on a full drive the note stays, and all that is left is done once there is room (NoRoomError).
  */
-async function landed(c: Config, note: PushNote, after: AfterMerge, more: (h: HandOver) => Record<string, unknown> = () => ({}), said: string[] = []): Promise<void> {
+async function landed(c: Config, note: PushNote, after: AfterMerge, half: HalfDone[], more: (h: HandOver) => Record<string, unknown> = () => ({}), said: string[] = []): Promise<void> {
   const events = readEvents(c.home), batch = note.tickets.map((x) => x.id);
   for (const x of note.tickets) {
     const h = readHandOver(c, x.id);
@@ -1347,7 +1483,10 @@ async function landed(c: Config, note: PushNote, after: AfterMerge, more: (h: Ha
         emitEvent(c, "merged", x.id, { branch: h.branch, commits, pushed_to: `${c.remote}/${c.branch}`, handed_over: x.head, batch, ...more(h) });
       }
       await askVerify(c, note.to, readRuns(c).filter((r) => r.hid?.includes(x.id)).flatMap((r) => r.reds.map((u) => ({ ...u, beside: r.run }))), { hid: true });
-      const todo = await afterPush(c, x, h, after).catch((e) => `it is on ${c.branch}, but not everything after the push was done: ${errorLine(e)}`), text = `${todo}${madeText(c, x.id)}`.trim();
+      const todo = await afterPush(c, x, h, after, half).catch((e) => {
+        if (lackIn(c, e)) throw e;
+        return `it is on ${c.branch}, but not everything after the push was done: ${errorLine(e)}`;
+      }), text = `${todo}${madeText(c, x.id)}`.trim();
       if (text) console.log(`${x.id}: ${text}`);
       const base = { v: 1 as const, id: x.id, head: x.head, at: nowIso() };
       if (text && !h.waiter) {
@@ -1355,6 +1494,8 @@ async function landed(c: Config, note: PushNote, after: AfterMerge, more: (h: Ha
         if (await decide(c, h, o)) await tell(after, h, o);
       } else await decide(c, h, { ...base, result: "merged", start: x.start, end: x.end, batch, said, note: text, log: h.waiter && existsSync(outputOf(c, x.id)) ? outputOf(c, x.id) : null });
     } catch (e) {
+      const full = lackIn(c, e);
+      if (full) throw full;
       console.log(`Warning: ${x.id} is on ${c.branch}, but its outcome could not be written: ${errorLine(e)}`); // still handed over: the next batch finds its commits on main
     }
   }
@@ -1367,19 +1508,19 @@ async function landed(c: Config, note: PushNote, after: AfterMerge, more: (h: Ha
 }
 
 /** A push whose worker died: did it arrive? Yes ⇒ the steps after it; no ⇒ its tickets are handed over as before. */
-async function settlePush(c: Config, after: AfterMerge): Promise<void> {
+async function settlePush(c: Config, after: AfterMerge, half: HalfDone[]): Promise<void> {
   const note = readPush(c);
   if (!note) return;
   fetchMainShared(c, c.repo, "");
   if (git(c.repo, "merge-base", "--is-ancestor", note.to, mainRef(c)).code === 0) {
-    console.log(`The push of ${note.tickets.map((x) => x.id).join(", ")} arrived (${short(note.to)}); its worker ended before it was done with it.`);
-    await landed(c, note, after);
+    console.log(`The push of ${note.tickets.map((x) => x.id).join(", ")} arrived (${short(note.to)}): what follows it was not all done yet.`);
+    await landed(c, note, after, half);
   } else await clearPush(c);
 }
 
 /** Wait before the remote is asked again: as long as it has been away, so that nothing waits more than twice as long as it had to; a new hand-over ends the wait. */
 async function remoteAway(c: Config, since: number): Promise<void> {
-  const until = Date.now() + Math.max(1000, Date.now() - since), asked = () => pending(c).map((h) => `${h.id} ${h.at}`).join("\n"), was = asked();
+  const until = Date.now() + pauseAfter(since), asked = () => pending(c).map((h) => `${h.id} ${h.at}`).join("\n"), was = asked();
   while (Date.now() < until && asked() === was) await sleep(Math.min(1000, until - Date.now()));
 }
 
@@ -1400,26 +1541,80 @@ export class Repeats {
 }
 
 /** One batch after another until nothing is handed over, or a new worker has taken over; the caller holds WORKER_LOCK (`worker`). */
-export async function mergeWork(c: Config, after: AfterMerge, worker: LongRun): Promise<void> {
+export async function mergeWork(c: Config, { done, returned }: AfterMerge, worker: LongRun): Promise<void> {
   mkdirSync(handoverDir(c), { recursive: true });
   new TestStore(storeDir(c)).pruneLater(); // the test commands it runs leave it to the worker
-  const suspects: Suspects = { of: [], own: [], onMain: [], waits: worker.left as Suspects["waits"], mainRuns: { on: "", said: new Map() }, asked: [] }, line = new Line(c), repeats = new Repeats();
-  for (let away = 0; ; ) {
-    await sweep(c);
+  const suspects: Suspects = { of: [], own: [], lack: readLack(c), onMain: [], waits: worker.left as Suspects["waits"], mainRuns: { on: "", said: new Map() }, asked: [], half: [] }, line = new Line(c), repeats = new Repeats();
+  if (!suspects.lack) writeLack(c, null); // not whole, if there is one; else one that ended while it waited for room has left it
+  /** Nobody could be told of it, with so much free on that drive: once there is more, they are (-1: at the next look). told: since when they waited when they were told last; tries in a row are 1 wait (lackOf). */
+  let untold: number | null = null, told = "";
+  const tellLack = () => {
+    const l = suspects.lack!, free = spaceOf(l.at)?.free ?? 0, wrote = writeLack(c, l);
+    if (wrote && (l.brief || told === l.since)) return void (untold = null);
+    untold = !wrote ? -1 : emitEvent(c, "no-room", l.tickets[0], { drive: l.drive, free: l.left, need: l.need, what: l.what, tickets: l.tickets, message: `${l.text}${l.what && ` — ${l.what}`}` }) ? null : free;
+    if (untold === null) told = l.since;
+  };
+  /** All wait for room, unless there is some again already, and nobody has to do anything. */
+  const waitFor = (e: NoRoomError, tickets: string[]) => {
+    const lack = (suspects.lack = lackOf(e, suspects.lack, tickets, readTook(c)));
+    untold = tickets.length ? -1 : null; // told when it is full again by the next look
+    console.log(message(e));
+    if (goesOn(lack) || !tickets.length) return;
+    console.log(`   ${lackLine(lack)}`);
+    tellLack();
+  };
+  /** They came back while the board could not be written for want of room: it still says that they are handed over, and their sessions were not told. That is tried again by itself (late), whatever the others wait for. */
+  const later: { h: HandOver; o: Returned; full: NoRoomError }[] = [];
+  let late: Lack | null = null;
+  const after: AfterMerge = {
+    done,
+    returned: (h, o) => returned(h, o).catch((e) => {
+      const full = lackIn(c, e);
+      if (!full) throw e;
+      later.push({ h, o, full });
+    }),
+  };
+  const tellThem = async () => {
+    for (const { h, o } of later.splice(0)) await tell(after, h, o);
+    if (later.length && !late) console.log(`${message(later[0].full)}. The board does not say yet that ${later.map((x) => x.h.id).join(", ")} came back: tried again until it does`);
+    late = later.length ? lackOf(later[0].full, late, [], []) : null;
+  };
+  /** What it writes between 2 rounds. On a full drive it cannot: then it waits for room as for a batch, and while it does that already it goes on without. */
+  const writes = async (work: Promise<unknown>): Promise<void> => {
+    try {
+      await work;
+    } catch (e) {
+      const full = lackIn(c, e);
+      if (!full) throw e;
+      if (!suspects.lack || goesOn(suspects.lack)) waitFor(full, pending(c).map((h) => h.id));
+    }
+  };
+  for (let away = 0, waited = false; ; ) {
+    await writes(sweep(c));
+    if (later.length && (!late || triesNow(late))) await tellThem();
     const hs = pending(c), note = readPush(c);
-    if (!hs.length && !note) return;
+    if (!hs.length && !note && !later.length) {
+      for (const x of suspects.half) if (isWorktree(c, x.h.worktree)) backOnBranch(c, x); // its ticket was withdrawn
+      return void writeLack(c, null);
+    }
     suspects.asked = suspects.asked.filter((a) => hs.some((k) => sameHandOver(a.h, k)));
-    await askedMain(c, suspects);
-    const asks = hs.filter((h) => waitsForMain(suspects, h)), first = firstOf(suspects, hs), idle = !note && (!!first || asks.length === hs.length), why = note ? null : worker.due(!idle);
+    await writes(askedMain(c, suspects));
+    const { lack } = suspects;
+    const on = lack && triesNow(lack), asks = hs.filter((h) => waitsForMain(suspects, h)), first = firstOf(suspects, hs), idle = !note && (!!first || asks.length === hs.length), full = !!lack && !on, why = note || suspects.half.length || later.length ? null : worker.due(!idle && !full);
     if (why && (await worker.passOn(why, suspects.waits))) return line.end();
     requireConfig(c);
-    if (idle) {
-      line.show(turns(c, hs, suspects), null, asks, first);
+    waited ||= full;
+    if (idle || full) {
+      if (full && lack!.brief && Date.now() >= lack!.until! && !goesOn(lack!)) lack!.brief = undefined, tellLack(); // it is time, and now there is none
+      else if (full && untold !== null && (spaceOf(lack!.at)?.free ?? 0) > untold) tellLack();
+      line.show(turns(c, hs, suspects), null, asks, first, full ? lackLine(lack!) : "");
       await sleep(Math.min(1000, heavyPollMs()));
       continue;
     }
     suspects.of = suspects.of.filter((h) => hs.some((k) => sameHandOver(h, k)));
     suspects.own = suspects.own.filter((o) => hs.some((k) => sameHandOver(o.h, k)));
+    if (on && waited) console.log(`== ${on}`);
+    waited = false;
     const turn = turns(c, hs, suspects)[0], these = turn?.hs ?? [], ids = note ? note.tickets.map((x) => x.id) : these.map((h) => h.id);
     if (turn?.why && hs.length > 1) console.log(`${these[0].id} is tested alone, in its own worktree: ${turn.why}.`);
     const p = progress(c, { kind: "merge", label: ids[0], id: ids[0], worktree: null, note: "vixtab ticket merge" });
@@ -1431,11 +1626,25 @@ export async function mergeWork(c: Config, after: AfterMerge, worker: LongRun): 
     }, shown = setInterval(show, 1000);
     try {
       show();
+      for (let x; (x = suspects.half[0]); suspects.half.shift()) {
+        const W = x.h.worktree, room = new RoomWatch([W]), why = isWorktree(c, W) ? backOnBranch(c, x) : "", full = why && room.failed(why, "VixTab cannot write");
+        room.end();
+        if (full) x.left = changesIn(W);
+        if (full) throw full;
+        if (why) console.log(`Warning: ${why}`);
+      }
       if (round) await round.run();
-      else await settlePush(c, after);
+      else await settlePush(c, after, suspects.half);
       if (round && repeats.again(JSON.stringify([turn, hs]), round.did)) await round.stuck();
       away = 0;
+      if ((!round || round.did) && suspects.lack) writeLack(c, (suspects.lack = null));
     } catch (e) {
+      const noRoom = lackIn(c, e);
+      if (noRoom) {
+        p.end("fail", errorLine(noRoom));
+        waitFor(noRoom, inIt().length ? inIt() : pending(c).map((h) => h.id)); // its only ticket has come back: the others wait
+        continue;
+      }
       if (!isNetwork(e)) {
         p.end("fail", errorLine(e));
         throw e;

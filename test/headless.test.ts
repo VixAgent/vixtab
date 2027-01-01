@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { cleanEnv } from "../src/core/claude.ts";
 import { wrapperUser } from "../src/core/headless.ts";
 import { gitWith } from "./git.ts";
+import { printed } from "./printed.ts";
 import { LIMIT } from "./wait.ts";
 
 const IS_WIN = process.platform === "win32";
@@ -65,7 +66,7 @@ describe("headless doctor and status", () => {
 
   test("doctor --headless: every check passes with a fake claude wrapper, no extension check", () => {
     const r = vt(P, ["doctor", "--headless", "--json"]);
-    const checks = JSON.parse(r.out) as { status: string; name: string; detail: string }[];
+    const checks = printed(r) as { status: string; name: string; detail: string }[];
     const names = checks.map((x) => x.name);
     for (const n of ["mode", "claude", "wrapper", "usage", "board", "worktrees", "remote", "heavy cap"]) expect(names).toContain(n);
     for (const n of ["extension", "trust", "skills", "cli", "sessions"]) expect(names).not.toContain(n);
@@ -88,7 +89,7 @@ describe("headless doctor and status", () => {
 
   test("a repository that git refuses, as another user owns it: said with git's own words and the command it names", () => {
     const r = vt(P, ["doctor", "--headless", "--json"], { ...env, GIT_TEST_ASSUME_DIFFERENT_OWNER: "1" });
-    expect(JSON.parse(r.out).find((x: { name: string }) => x.name === "repo")).toMatchObject({ status: "FAIL", detail: expect.stringContaining("dubious ownership"), fix: expect.stringMatching(/^git config --global --add safe\.directory /) });
+    expect(printed(r).find((x: { name: string }) => x.name === "repo")).toMatchObject({ status: "FAIL", detail: expect.stringContaining("dubious ownership"), fix: expect.stringMatching(/^git config --global --add safe\.directory /) });
     expect(r.code).toBe(1);
   }, LIMIT);
 
@@ -96,7 +97,7 @@ describe("headless doctor and status", () => {
     const bad = join(root, IS_WIN ? "bad.cmd" : "bad");
     writeFileSync(bad, IS_WIN ? "@echo off\r\nexit /b 3\r\n" : "#!/bin/sh\nexit 3\n", { mode: 0o755 });
     const r = vt(P, ["doctor", "--headless", "--json"], { ...env, VIXTAB_CLAUDE_BIN: bad });
-    const checks = JSON.parse(r.out) as { status: string; name: string }[];
+    const checks = printed(r) as { status: string; name: string }[];
     expect(checks.find((x) => x.name === "claude")!.status).toBe("FAIL");
     expect(checks.find((x) => x.name === "wrapper")!.status).toBe("FAIL");
     expect(r.code).toBe(1);
@@ -108,7 +109,7 @@ describe("headless doctor and status", () => {
     expect(r.out).toContain("(headless, no VS Code): ready");
     expect(r.out).toMatch(/board +.*0 ticket\(s\)/);
     expect(r.out).not.toMatch(/extension|window \d/i);
-    const j = JSON.parse(vt(P, ["status", "--headless", "--json"]).out);
+    const j = printed(vt(P, ["status", "--headless", "--json"]));
     expect(j.headless).toBe(true);
     expect(j.ready).toBe(true);
     expect(j.extension).toBeUndefined();

@@ -10,7 +10,7 @@ import { holderOf, statusEdit } from "../core/claims.ts";
 import { type Config, branchOf, mainRef, worktreeOf } from "../core/config.ts";
 import { configNow, requireConfig, waitsForConfig } from "../core/confignow.ts";
 import { emitEvent } from "../core/events.ts";
-import { type HandOver, type HowTested, type Outcome, type Returned, ensureWorker, forget, handOver, keepCommits, leftThere, pending, readHandOver, readOutcome, readPush, startWorker, thisProcess, withdraw, workerLives, workerLog, workerPid } from "../core/handover.ts";
+import { type HandOver, type HowTested, type Outcome, type Returned, ensureWorker, forget, handOver, keepCommits, lackHere, leftThere, pending, readHandOver, readOutcome, readPush, startWorker, thisProcess, withdraw, workerLives, workerLog, workerPid } from "../core/handover.ts";
 import { inheritedSlot } from "../core/heavy.ts";
 import { CPUS_ENV, SLOT_ENV } from "../core/heavyenv.ts";
 import { ConflictError, conflictFiles, fetchMain, mainAt } from "../core/maingit.ts";
@@ -20,6 +20,7 @@ import { lastOutput } from "../core/bglog.ts";
 import { alive } from "../core/proc.ts";
 import { barsOn, errorLine, gateLine, intervalSecOf, nameFor, progress, progressText, projectProgress, resultOfError } from "../core/progress.ts";
 import { git, gitOk, gitRemote, headBranch, gitRemoteOk, refAt, refOk, remoteFailure } from "../core/run.ts";
+import { FREES, NoRoomError, lackLine } from "../core/room.ts";
 import { aboutVerify } from "../core/verifystate.ts";
 import { VixError, fail, fmtLimit, native, parseDurationSec, sleep, tidy, today } from "../core/util.ts";
 import { doneTicket, requireAnswer } from "./ticketdone.ts";
@@ -148,7 +149,7 @@ function outputTail(c: Config): string {
 /** What the worker decides about `h`; meanwhile its progress on stderr (each new phase, and every progress.intervalSec), and a new worker for one that died. */
 async function decision(c: Config, h: HandOver): Promise<Outcome> {
   const every = intervalSecOf(c) * 1000, canStart = sayConfig(c, h.id), state = () => JSON.stringify([pending(c), readPush(c)]);
-  let worker = 0, was = "", idle = 0, told = Date.now(), looked = 0, phase = "";
+  let worker = 0, was = "", idle = 0, told = Date.now(), looked = 0, phase = "", full = "";
   for (;; await sleep(200)) {
     // In this order: the worker writes the outcome before it removes the record.
     const now = readHandOver(c, h.id), o = readOutcome(c, h.id);
@@ -163,6 +164,9 @@ async function decision(c: Config, h: HandOver): Promise<Outcome> {
     }
     if (Date.now() - looked < 1000) continue;
     looked = Date.now();
+    const lack = lackHere(c);
+    if (lack && lack.since !== full) console.error(`${h.id}: ${lackLine(lack)}`);
+    full = lack?.since ?? "";
     // Its own record, and while that is a wait, what the worker does now.
     const pid = workerPid(c), rs = projectProgress(c).filter((x) => x.pid === pid && x.phase !== "starting"), own = rs.find((x) => x.id === h.id || x.ids?.includes(h.id));
     const runs = own && own.phase !== "wait-batch" ? [own] : [...(own ? [own] : []), ...rs.filter((x) => x.phase !== "wait-batch")];
@@ -195,7 +199,10 @@ export async function mergeTicket(c: Config, id: string, W: string, how: HowTest
   if (/^⏳ (HANDED OVER|RETURNED)/.test(readBoard(c).rows.find((r) => r.id === id)?.status ?? "")) await boardStatus(c, id, STATUS.doing(holderOf(c, id)), "merging");
   for (;;) {
     const h = await giveOver(c, { id, worktree: W, how, waiter: thisProcess() }), o = await decision(c, h);
-    await forget(c, id);
+    await forget(c, id).catch((e) => {
+      if (o.result !== "merged") throw e;
+      console.error(`Warning: ${id} is on ${c.branch}, but what the merge worker said of it could not be put away: ${errorLine(e)}`);
+    });
     if (o.result === "merged") {
       // The output has most of what the tests said of themselves; the timings come last.
       const log = o.log && existsSync(o.log) ? o.log : null, output = log ? readFileSync(log, "utf8").trimEnd() : "", said = o.said.filter((l) => !output.includes(l));
@@ -330,7 +337,7 @@ export async function finishTicket(c: Config, id: string, pushOnly: boolean, how
       left = ` — the branch was not pushed: ${e instanceof Error ? e.message.split("\n")[0] : e}`;
       console.log(`Warning${left}`);
     }
-    return res("tests-failed", commits, { branch_pushed: pushed, message: message + left, ...(why === "timeout" ? { timed_out: true } : why === "out-of-memory" ? { out_of_memory: true } : {}) });
+    return res("tests-failed", commits, { branch_pushed: pushed, message: message + left, ...(why === "timeout" ? { timed_out: true } : why === "out-of-memory" ? { out_of_memory: true } : why === "no-room" ? { no_room: true } : {}) });
   };
   if (pushOnly) {
     fetchMain(c);
@@ -341,16 +348,23 @@ export async function finishTicket(c: Config, id: string, pushOnly: boolean, how
       const timeoutSec = how.timeoutSec;
       const sel = selectionOf(c, W, base, { full: how.full });
       const p = progress(c, { kind: "merge", label: id, worktree: W, note: "finish --push-branch" });
-      const { code, timedOut, retried, failed, outOfMemory } = await (async () => {
+      const ran = await (async () => {
         try {
           return await gateRun(c, W, test, { phase: "pre", base, timeoutSec, toStderr, selection: sel }, "", {
             heavy: how.heavy, progress: p, expectedMs: medianPreMs(c), cache, forced: how.full || !!sel?.forced,
           });
         } catch (e) {
           p.end(resultOfError(e), errorLine(e));
+          if (e instanceof NoRoomError) return e;
           throw e;
         }
       })();
+      if (ran instanceof NoRoomError) {
+        const message = `${ran.message} — branch ${branch} pushed for a look, the ticket stays open. ${FREES}`;
+        emitEvent(c, "failed", id, { step: "finish", reason: "no-room", code: ran.code, message });
+        return red(ownCommits(), message, "no-room");
+      }
+      const { code, timedOut, retried, failed, outOfMemory } = ran;
       p.end(timedOut ? "timeout" : code !== 0 ? "fail" : "ok", timedOut ? "timed out" : code !== 0 ? `exit ${code}` : undefined);
       if (code !== 0 || timedOut) {
         const why = timedOut ? "timeout" : outOfMemory && !failed?.length ? "out-of-memory" : "tests-failed";

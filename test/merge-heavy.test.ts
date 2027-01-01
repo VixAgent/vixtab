@@ -17,6 +17,7 @@ import { cli, concurrent, e2e } from "./e2e.ts";
 import { STAY } from "./temp.ts";
 import { until } from "./wait.ts";
 import { DUR, re } from "./duration.ts";
+import { printed } from "./printed.ts";
 
 const { root, env, sh: run, repo } = e2e("vixtab-mergeheavy-", {
   set: {
@@ -355,7 +356,7 @@ concurrent("config: merge.heavy (VIXTAB_MERGE_HEAVY) and merge.mem (VIXTAB_MERGE
   const p = await project("config");
   const config = JSON.stringify(join(import.meta.dir, "..", "src", "core", "config.ts"));
   const show = (more: Record<string, string> = {}) => p.sh([process.execPath, "-e", `const { loadConfig } = await import(${config}); console.log(JSON.stringify(loadConfig().merge))`], p.P, more);
-  const merge = async (more: Record<string, string> = {}) => JSON.parse((await show(more)).out);
+  const merge = async (more: Record<string, string> = {}) => printed(await show(more));
   expect(await merge()).toMatchObject({ heavy: true, memMB: null });
   expect((await merge({ VIXTAB_MERGE_HEAVY: "0" })).heavy).toBe(false);
   p.config({ heavy: false, mem: "8G" });

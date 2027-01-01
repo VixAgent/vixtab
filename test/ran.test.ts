@@ -5,7 +5,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { loadConfig } from "../src/core/config.ts";
-import { forgetRan, ranEnds, ranGreen, ranIn, ranNot, ranStarts } from "../src/core/ran.ts";
+import { forgetRan, ranEnds, ranGreen, ranIn, ranNot, ranStarts, tookHere, tookIn } from "../src/core/ran.ts";
+import { gitDirs } from "../src/core/run.ts";
 import { runCachedTests } from "../src/core/testcache.ts";
 import { IS_WIN, fileHooks } from "../src/core/util.ts";
 import { TESTER, gitWith } from "./git.ts";
@@ -142,5 +143,48 @@ for await (const l of console) (l === "s" ? ranStarts(W, "app") : l === "g" ? (r
     expect([existsSync(at), ranIn(W)]).toEqual([false, { lint: "key" }]);
     forgetRan(W);
     expect([ranIn(W), existsSync(dir)]).toEqual([{}, false]);
+  }, LIMIT);
+
+  test("how long a step took is known for this worktree only, also after a clean; its first run is the one that found nothing here, not the next after a red one", () => {
+    const r = repo(), W = r.dir, other = `${W}-other`;
+    git(W, "worktree", "add", "-q", "--detach", other);
+    /** A run of `step` that took `ms`, or was red: whether it was the first one, and what is known then. */
+    const run = (dir: string, step: string, ms?: number) => {
+      ranStarts(dir, step);
+      const first = ms === undefined ? "red" : tookHere(dir, step, ms);
+      ranEnds(dir);
+      return [first, tookIn(dir, step)];
+    };
+    expect([tookIn(W, "app"), run(W, "app", 1700), run(W, "app", 40), run(W, "app")]).toEqual([null, [true, 1700], [false, 40], ["red", 40]]);
+    forgetRan(W);
+    expect([run(W, "app", 50), tookIn(other, "app"), tookIn(W, "lint")]).toEqual([[false, 50], null, null]);
+    expect([run(other, "app"), run(other, "app"), run(other, "app", 30)]).toEqual([["red", null], ["red", null], [false, 30]]);
+  }, LIMIT);
+
+  test("a worktree where a vixtab that noted no times has run steps: none of its next runs is a first one, also after the clean before a batch, which takes the notes", () => {
+    const r = repo(), at = (dir: string, name: string) => join(gitDirs(dir).dir, "vixtab", name);
+    const first = (dir: string, step: string) => (ranStarts(dir, step), tookHere(dir, step, 46));
+    let k = 0;
+    /** A new worktree in which "app" ran, as an older vixtab leaves it. */
+    const older = (end: (dir: string) => void) => {
+      const dir = `${r.dir}-older${++k}`;
+      git(r.dir, "worktree", "add", "-q", "--detach", dir);
+      ranStarts(dir, "app"), end(dir), ranEnds(dir);
+      rmSync(at(dir, "took"), { recursive: true });
+      return dir;
+    };
+    const green = older((dir) => ranGreen(dir, "app", "key")), red = older(() => {}), cleaned = older((dir) => ranGreen(dir, "app", "key")), old = older((dir) => forgetRan(dir));
+    forgetRan(cleaned);
+    writeFileSync(at(old, "ran.json"), "{}");
+    // "lint" may have run in an earlier batch, whose notes the clean after it took.
+    expect([green, red, cleaned, old].map((dir) => [first(dir, "app"), first(dir, "lint")])).toEqual(Array(4).fill([false, false]));
+    // A note of the step without its time, beside the times of others: an older vixtab ran it since.
+    const mixed = `${r.dir}-mixed`;
+    git(r.dir, "worktree", "add", "-q", "--detach", mixed);
+    expect(first(mixed, "lint")).toBe(true);
+    const had = readdirSync(at(mixed, "took"));
+    ranStarts(mixed, "app"), ranEnds(mixed);
+    for (const x of readdirSync(at(mixed, "took"))) if (!had.includes(x)) rmSync(join(at(mixed, "took"), x));
+    expect([first(mixed, "app"), first(mixed, "uses")]).toEqual([false, true]);
   }, LIMIT);
 });

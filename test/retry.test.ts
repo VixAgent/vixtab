@@ -11,6 +11,7 @@ import {
 import { TestStore, junitFailures, runCachedTests } from "../src/core/testcache.ts";
 import { VixError } from "../src/core/util.ts";
 import { TESTER, gitWith } from "./git.ts";
+import { printed } from "./printed.ts";
 import { test } from "./quiet.ts";
 import { LIMIT } from "./wait.ts";
 
@@ -327,7 +328,7 @@ describe("the CLI", () => {
     const out = vt(r.dir, "flaky").out.trimEnd().split("\n");
     expect(out.length).toBe(2);
     expect(out[0]).toMatch(/^ {2}3 retries \(2 passed on retry, 1 failed again\), last \d+s ago — test\/r\.test\.ts "repo add" \[unit\] in T-001, T-002, T-003$/);
-    expect(JSON.parse(vt(r.dir, "flaky", "--json", "--since", "7d").out).map((x: { test: string; retries: number }) => [x.test, x.retries])).toEqual([["repo add", 3], ["other", 1]]);
+    expect(printed(vt(r.dir, "flaky", "--json", "--since", "7d")).map((x: { test: string; retries: number }) => [x.test, x.retries])).toEqual([["repo add", 3], ["other", 1]]);
     expect(vt(r.dir, "flaky", "--since", "nope").code).toBe(2);
   }, LIMIT);
 });

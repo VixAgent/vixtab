@@ -4,8 +4,9 @@ import type { Config } from "./config.ts";
 import { readEvents } from "./events.ts";
 import { gateWorktreeOf, unstick } from "./gatewt.ts";
 import type { HandOver } from "./handover.ts";
+import { rebasing } from "./mainline.ts";
 import { git, gitOk, refOk, treeOf } from "./run.ts";
-import { sameFolder } from "./util.ts";
+import { VixError, sameFolder } from "./util.ts";
 
 /** A ticket in a batch: its commits as they are there (start: the commit they sit on). */
 export type Car = { h: HandOver; start: string; end: string };
@@ -26,8 +27,10 @@ function apply(c: Config, D: string, main: string, onto: string, h: HandOver): {
   // One that broke off half way (a file held open, a lock left) may be past that too: the next ticket starts from `onto` alone. Never by force in a ticket's own worktree.
   const gate = sameFolder(D, gateWorktreeOf(c));
   if (gate) unstick(D);
-  gitOk(D, "checkout", "-q", "--detach", ...(gate ? ["--force"] : []), onto);
-  return files.length ? { files } : { text: `git rebase of ${h.id} (${h.head.slice(0, 10)}) failed:\n${(r.err || r.out).trim()}` };
+  const text = `git rebase of ${h.id} (${h.head.slice(0, 10)}) failed:\n${(r.err || r.out).trim()}`, at = git(D, "checkout", "-q", "--detach", ...(gate ? ["--force"] : []), onto);
+  if (!at.code && !gate && rebasing(D)) throw new VixError(text); // git could not take it back: whoever builds the batch does (halfDone)
+  if (at.code) throw new VixError(`${text}\n${(at.err || at.out).trim()}`); // both: the 1st may be the only one that says why
+  return files.length ? { files } : { text };
 }
 
 /** The newest commit of main since `h` left it that changes one of `files`, and the ticket it came from. */

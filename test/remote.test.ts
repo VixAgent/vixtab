@@ -10,6 +10,7 @@ import { finishText } from "../src/commands/remote.ts";
 import { sampleTranscript } from "../src/core/transcript.ts";
 import { samePath } from "../src/core/util.ts";
 import { gitWith } from "./git.ts";
+import { printed } from "./printed.ts";
 import { STAY } from "./temp.ts";
 import { LIMIT, until } from "./wait.ts";
 
@@ -218,7 +219,7 @@ describe("connect, status, disconnect", () => {
     expect(r.code).toBe(2);
     expect(r.err).toContain("vixtab remote connect");
     expect((await vt(root, "remote", "connect", "http://jobs.example.com")).code).toBe(2);
-    expect(JSON.parse((await vt(root, "remote", "status", "--json")).out).connected).toBe(false);
+    expect(printed(await vt(root, "remote", "status", "--json")).connected).toBe(false);
   }, LIMIT);
 
   test("a refused token exits 3 and stores nothing", async () => {
@@ -248,7 +249,7 @@ describe("connect, status, disconnect", () => {
     expect(st.out).toMatch(/^cursor +: 2$/m);
     expect(st.out).toContain("jobs      : 2 of the last 14 days");
     expect(st.out + st.err).not.toContain(TOKEN);
-    const js = JSON.parse((await vt(root, "remote", "status", "--json")).out);
+    const js = printed(await vt(root, "remote", "status", "--json"));
     expect(js).toMatchObject({ connected: true, url: URL_, cursor: "2", jobs: 2, watch: null });
     expect(JSON.stringify(js)).not.toContain(TOKEN);
   }, LIMIT);
@@ -285,7 +286,7 @@ describe("watch", () => {
     await until("the cache", () => jobsCache().cursor === "5");
     const c = jobsCache();
     expect(c.jobs.map((j: any) => [j.id, j.state])).toEqual([["JOB-1", "done"], ["JOB-2", "done"]]);
-    expect(JSON.parse((await vt(root, "remote", "status", "--json")).out).watch.pid).toBe(w2.p.pid);
+    expect(printed(await vt(root, "remote", "status", "--json")).watch.pid).toBe(w2.p.pid);
     await w2.stop();
   }, LIMIT);
 
@@ -310,7 +311,7 @@ describe("show and log", () => {
   test("show prints the job (--json as sent); another user's job is a clear 404 (exit 4)", async () => {
     const js = await vt(root, "remote", "show", "JOB-2", "--json");
     expect(js.code).toBe(0);
-    expect(JSON.parse(js.out)).toEqual(jobs.two);
+    expect(printed(js)).toEqual(jobs.two);
     const text = (await vt(root, "remote", "show", "JOB-1")).out;
     for (const s of ["# JOB-1: Add one.txt", "- **State:** done (branch-pushed)", "job work on one.txt", "transcript kept by the runner", "Kept the file at the root."]) expect(text).toContain(s);
     const other = await vt(root, "remote", "show", "JOB-9");
@@ -505,7 +506,7 @@ process.exit(process.exitCode ?? 0);
     expect(w.err()).not.toContain(TOKEN);
     expect(offersCache().offers.map((o: any) => o.id)).toEqual(["JOB-6", "JOB-5"]);
     expect(existsSync(join(home, "wt-JOB-5"))).toBe(false);
-    expect(JSON.parse((await vt(root, "remote", "status", "--json")).out).offers).toEqual(["JOB-6", "JOB-5"]);
+    expect(printed(await vt(root, "remote", "status", "--json")).offers).toEqual(["JOB-6", "JOB-5"]);
     // A restart goes on after the last job returned: nothing is listed again.
     const mark2 = srv.requests.length;
     const w2 = startWatch("--jobs");
@@ -598,7 +599,7 @@ process.exit(process.exitCode ?? 0);
     expect(existsSync(join(prefs, "remote.json"))).toBe(false);
     expect(existsSync(join(cache, "remote", "jobs.json"))).toBe(false);
     expect(existsSync(join(cache, "remote", "offers.json"))).toBe(false);
-    expect(JSON.parse((await vt(root, "remote", "status", "--json")).out).connected).toBe(false);
+    expect(printed(await vt(root, "remote", "status", "--json")).connected).toBe(false);
   }, LIMIT);
 });
 

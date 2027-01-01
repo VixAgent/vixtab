@@ -14,11 +14,13 @@ export type By = { dir?: string; pids?: () => (number | null | undefined)[]; mov
 /** The limit of a test that starts git, the CLI or merges: only against one that never ends. How long those may stand still is what the waits ask. */
 export const LIMIT = 600_000;
 
-/** Nobody there for so long, seen again and again: not just a process that is starting, whose folder cannot be read yet. */
+/** Nobody there for so long, seen again and again (GONE_LOOKS): not just a process that is starting, whose folder cannot be read yet. */
 const GONE_MS = 10_000;
 /** Without a sign for so long: 3 times the 30 s that lie between 2 lines of a program that says how far it is. */
 export const STILL_MS = 3 * 30_000;
 const LOOK_MS = 50, WHO_MS = 2500;
+/** As many looks as there are in GONE_MS where a look takes no time. On a busy machine it takes seconds, and 1 or 2 of them would fill that time. */
+const GONE_LOOKS = GONE_MS / WHO_MS;
 
 /** The waits of a test that are not over yet, for the error of its time limit. */
 export const waits = new AsyncLocalStorage<Set<() => string>>();
@@ -47,22 +49,23 @@ export async function until(what: string, is: () => boolean, by?: By, ms = STILL
   };
   all?.add(text);
   try {
-    let last = from, there = from, looked = from, asked = 0, sign: string | undefined, pids = "";
+    let last = from, there = from, looked = from, asked = 0, alone = 0, sign: string | undefined, pids = "";
     for (; !is(); await Bun.sleep(LOOK_MS)) {
       const now = Date.now();
       if (now - looked > LOOK_MS * 200) (last += now - looked), (there += now - looked); // this process itself had no turn
       looked = now;
       if (by?.moved) {
         const s = by.moved();
-        if (s !== sign) (sign = s), (last = there = now);
+        if (s !== sign) (sign = s), (last = there = now), (alone = 0);
       }
       // Each wait by its own time: the list is shared, and one that others had asked for would leave this one without a look until it gives up.
       if (by && (by.dir || by.pids) && now - Math.max(last, asked) > WHO_MS) {
         const w = who(by).join();
         asked = Date.now();
-        if (w) there = Date.now();
+        if (w) (there = Date.now()), (alone = 0);
+        else alone++;
         if (w !== pids) (pids = w), (last = Date.now());
-        if (Date.now() - there > GONE_MS) return fail("nobody is left who could do it");
+        if (alone >= GONE_LOOKS && Date.now() - there > GONE_MS) return fail("nobody is left who could do it");
       }
       if (Date.now() - last > ms) return fail(by ? `nothing has moved for ${secs(last)} s` : `not within ${ms / 1000} s`);
     }

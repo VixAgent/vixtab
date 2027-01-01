@@ -9,7 +9,7 @@ import { machineCpus } from "./resources.ts";
 import { checkHome } from "./home.ts";
 import { checkoutOf, git } from "./run.ts";
 import { type SelectConfig, relDir } from "./select.ts";
-import { fail, isInside, longPath, norm, parseDurationSec, parseSizeMB } from "./util.ts";
+import { fail, isInside, jsonOf, longPath, norm, parseDurationSec, parseSizeMB } from "./util.ts";
 
 export type Config = {
   /** Main checkout (worktrees share its .git). */
@@ -272,7 +272,7 @@ export function loadConfig(cwd = process.cwd()): Config {
   const repo = findRepo(cwd), { file: configFile, text: configText } = configSource(repo);
   const parse = (text: string, where: string) => {
     try {
-      return JSON.parse(text);
+      return jsonOf(text);
     } catch (e) {
       fail(`${where}: invalid JSON (${(e as Error).message})`, 2);
     }

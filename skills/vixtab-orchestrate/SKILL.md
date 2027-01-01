@@ -81,6 +81,9 @@ for the tickets still running, so nothing is missed while you work; then handle 
   (`vt status`), then help with one line to NAME, or `Continue ticket <ID> …` in a new session as for `gone`.
 - `rebase <ID> <files>` ⇒ SendMessage to NAME: `main now changes <files>; rebase on main and re-run vt test before you hand over.` Not
   for a ticket ⏳ HANDED OVER: the merge worker puts it on the newest main itself.
+- `no-room <drive> <free> free, goes on with <need>` (or `tries again by itself`) ⇒ the merge worker met a full drive and waits. No ticket is at fault and none comes back: tell
+  no session anything, open no ticket for it. Tell the user in one line, with what `vt worktree prune --build --dry-run` would free, and run it
+  without `--dry-run` only when the user says so. The merges go on by themselves once there is room. Until then open no new tabs that build. `returned <ID> no-room` is another thing: that ticket fills the drive by itself.
 - `main-red <commit> <ID> <test>` ⇒ a test the merges skipped is red on main; `<ID>` is the ticket whose commit broke it.
   Nothing is released from a red main and every merge runs that test until it is green, so put this first, before other
   tickets: a new ticket that fixes it (`vt ticket new "Fix <test> on main"`, body: the test, the commit, `vt status`'s `red:`

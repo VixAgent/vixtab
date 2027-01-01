@@ -1,6 +1,6 @@
 // vixtab init — add VixTab to a repository: the private board in <home>/board and <home>/vixtab.config.json. Nothing is committed
 // in the project.
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { type Options, has, parseArgs, str } from "../core/args.ts";
 import { boardDir, createBoard, isLegacy, legacyNotice, syncBoard } from "../core/boardstore.ts";
@@ -8,7 +8,7 @@ import { defaultHome, findRepo, loadConfig } from "../core/config.ts";
 import { ensureSkillsFor } from "../core/skills.ts";
 import { type TestDetection, detectSetup, detectTests, detectionLines } from "../core/testdetect.ts";
 import { Tree } from "../core/testcache.ts";
-import { native } from "../core/util.ts";
+import { native, saveTexts } from "../core/util.ts";
 
 export const HELP = `vixtab init [--test "<command>"]
 
@@ -60,12 +60,11 @@ export async function init(argv: string[]): Promise<void> {
       }
     const steps = tests?.found.map((f) => f.step) ?? [];
     const cfg = { branch: "main", test: test ?? "", ...(steps.length ? { tests: { steps } } : {}), setup: setup?.run ?? "", ports: { base: 4000 }, hotFiles: [] as string[] };
-    mkdirSync(home, { recursive: true });
-    if (!existsSync(file)) writeFileSync(file, JSON.stringify(cfg, null, 2) + "\n");
+    if (!existsSync(file)) saveTexts({ [file]: JSON.stringify(cfg, null, 2) + "\n" }, { [file]: null });
     created.push(native(file));
     c = loadConfig();
   }
-  if (createBoard(c)) created.push(`${native(boardDir(c))} (README.md, TEMPLATE.md)`);
+  if (await createBoard(c)) created.push(`${native(boardDir(c))} (README.md, TEMPLATE.md)`);
   console.log(created.length ? `Created: ${created.join(", ")}` : "Already initialized (nothing created).");
   console.log(`  board  : ${native(boardDir(c))}   (private: a local git repository, never pushed)`);
   console.log(`  config : ${native(c.configFile!)}`);

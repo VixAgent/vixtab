@@ -1,7 +1,8 @@
 // vixtab worktree list | prune — the ticket worktrees in <home> (wt-<id>): what each one holds and its size, and removing the
 // leftovers (finished tickets, merged branches nobody holds, folders git no longer knows) and their build folders. The merge
 // gate worktree (<home>/wt-merge) is listed too and never removed, nor its build folders.
-import { existsSync, lstatSync, readdirSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import { type Options, has, parseArgs, specOf } from "../core/args.ts";
 import { readBoard } from "../core/boardstore.ts";
 import { isDone, readClaim, unmergedCommits } from "../core/claims.ts";
@@ -10,12 +11,15 @@ import type { Check } from "../core/headless.ts";
 import { GATE_WORKTREE, OLD_GATE_WORKTREE, gateWorktreeOf, readGateState } from "../core/gatewt.ts";
 import { VERIFY_WORKTREE } from "../core/verifystate.ts";
 import { MERGE_LOCK, fetchMain, locksOf } from "../core/maingit.ts";
+import { errorLine } from "../core/progress.ts";
 import { processesInside } from "../core/proc.ts";
 import { type Cleared, clearTree, deleteTree, stayedWarning } from "../core/rmtree.ts";
+import { lackHere } from "../core/handover.ts";
+import { FREES, roomNow } from "../core/room.ts";
 import { git, refAt } from "../core/run.ts";
 import { fmtDuration } from "../core/format.ts";
 import { LEFTOVER_FIX, type Leftover, removeWorktree } from "../core/ticketwt.ts";
-import { fail, fmtBytes, native, realKey } from "../core/util.ts";
+import { fail, fmtBytes, native, nowIso, realKey, writeAtomic } from "../core/util.ts";
 
 export const HELP = `vixtab worktree — the ticket worktrees in <home> (wt-<id>): their sizes, and removing the leftovers
 
@@ -217,6 +221,46 @@ export function measure(dir: string): Measure {
   return out;
 }
 
+/** The build folders of the worktrees when somebody measured them last (doctor, worktree list): vixtab status shows them, and measures nothing. */
+type Builds = { at: string; builds: { name: string; size: number }[] };
+const buildsFile = (c: Config) => join(c.locks, "build-folders.json");
+/** builds: by worktree, what deleting its build folders would give back. */
+function noteBuilds(c: Config, all: { name: string; m: Measure }[]): Builds {
+  const now = { at: nowIso(), builds: all.map(({ name, m }) => ({ name, size: m.builds.reduce((n, b) => n + b.frees, 0) })).filter((b) => b.size > 0).sort((a, b) => b.size - a.size) };
+  try {
+    mkdirSync(c.locks, { recursive: true });
+    writeAtomic(buildsFile(c), JSON.stringify(now));
+  } catch {} // shown by whoever measures next
+  return now;
+}
+function knownBuilds(c: Config): Builds | null {
+  try {
+    const x = JSON.parse(readFileSync(buildsFile(c), "utf8")) as Builds;
+    return Array.isArray(x?.builds) ? { ...x, builds: x.builds.filter((b) => existsSync(join(c.home, b.name))) } : null;
+  } catch {
+    return null;
+  }
+}
+/** So many build folders are named: the line stays 1 line, and the largest are where the room is. vixtab worktree list has them all. */
+const LARGEST = 3;
+/** The room of the project's drives and its largest build folders, as last measured (null: never). */
+export const roomJson = (c: Config, known = knownBuilds(c)) => ({ drives: roomNow(c), build_folders: known });
+/**
+ * doctor's and status's line about room: what is free on each drive that the project writes to, what went of it during the last batch, and the largest build folders.
+ * A warning when the merge worker waits for room, or less is free than went during the last batch. `sizes`: measure the build folders now.
+ */
+export function roomCheck(c: Config, sizes: boolean): Check {
+  const known = sizes ? noteBuilds(c, (existsSync(c.home) ? readdirSync(c.home) : []).filter((n) => n.startsWith("wt-")).map((name) => ({ name, m: measured(join(c.home, name)) }))) : knownBuilds(c), { drives } = roomJson(c, known);
+  const lack = lackHere(c), short = drives.filter((d) => d.lastBatch !== null && d.free < d.lastBatch), old = known && !sizes ? `, ${fmtDuration(Math.max(0, Date.now() - Date.parse(known.at)))} ago` : "";
+  const on = drives.map((d) => `${d.drive} ${fmtBytes(d.free)} free of ${fmtBytes(d.total)} (${d.holds.join(", ")}${d.lastBatch ? `; ${fmtBytes(d.lastBatch)} went during the last batch` : ""})`).join(" · ");
+  const builds = known?.builds.length ? `; largest build folders${old}: ${known.builds.slice(0, LARGEST).map((b) => `${b.name} ${fmtBytes(b.size)}`).join(", ")}` : "";
+  const why = lack ? `the merge worker waits for room on ${lack.drive}. ` : short.length ? `less room on ${short.map((d) => d.drive).join(", ")} than went during the last batch. ` : "";
+  return { status: why ? "WARN" : "OK", name: "room", detail: `${why}${on}${builds}${why || !builds ? "" : ` — ${FREES}`}`, ...(why ? { fix: FREES } : {}) };
+}
+const sizesOf = new Map<string, Measure>();
+/** measure, once in this process: 2 lines of doctor tell the size of the gate worktree. */
+const measured = (dir: string): Measure => sizesOf.get(dir) ?? sizesOf.set(dir, measure(dir)).get(dir)!;
+
 // ── Deleting (src/core/rmtree.ts) ───────────────────────────────────────────────────────────────────────────────────────
 /** Delete the build folders of a measured worktree; returns the space freed (the folders that went entirely). */
 function deleteBuilds(W: string, m: Measure, only?: (path: string) => boolean): number {
@@ -256,7 +300,7 @@ export function gateWorktreeCheck(c: Config, sizes: boolean): Check | null {
   if (!s)
     return { status: "WARN", name, detail: `${native(G)} is not a worktree git knows`, fix: "the next merge that tests there removes it and creates a new one" };
   const ago = (iso: string) => `${fmtDuration(Math.max(0, Date.now() - Date.parse(iso)))} ago`;
-  const m = sizes ? measure(G) : null;
+  const m = sizes ? measured(join(c.home, GATE_WORKTREE)) : null;
   const builds = m?.builds.filter((b) => b.size > 0).map((b) => `${b.path} ${fmtBytes(b.size)}`).join(", ");
   const detail =
     `${native(G)}${m ? `: ${fmtBytes(m.size)}${builds ? ` (${builds})` : ""}` : ""}, last used ${s.used ? `${ago(s.used.at)} by ${s.used.by} at ${s.used.sha.slice(0, 10)}` : "never"}` +
@@ -276,6 +320,7 @@ const yesNo = (b: boolean | null) => (b === null ? "?" : b ? "yes" : "no");
 function list(c: Config, json: boolean): void {
   const ws = scanWorktrees(c, true);
   const ms = ws.map((w) => measure(w.folder));
+  noteBuilds(c, ws.map((w, i) => ({ name: w.name, m: ms[i] })));
   const total = { worktrees: ws.length, leftovers: ws.filter((w) => w.leftover).length, size: 0, frees: 0 };
   for (const m of ms) (total.size += m.size), (total.frees += m.frees);
   if (json) {
@@ -371,9 +416,14 @@ async function prune(c: Config, dryRun: boolean, build: boolean): Promise<void> 
     }
     console.log(`\n${label(w)} (${w.why}):`);
     // Held while it goes, however long that takes: a merge of VixTab 1.0 that starts meanwhile waits, then makes it anew.
-    const free = w.name === OLD_GATE_WORKTREE ? locksOf(c).tryTake(MERGE_LOCK, "vixtab worktree prune") : () => {};
+    let free: (() => void) | null = () => {}, kept = "a merge runs, which may use it";
+    try {
+      if (w.name === OLD_GATE_WORKTREE) free = locksOf(c).tryTake(MERGE_LOCK, "vixtab worktree prune");
+    } catch (e) {
+      [free, kept] = [null, errorLine(e)]; // no room for the lock: the others that go make some
+    }
     if (!free) {
-      console.log("  kept: a merge runs, which may use it");
+      console.log(`  kept: ${kept}`);
       continue;
     }
     try {

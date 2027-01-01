@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { VERSION } from "../src/version.ts";
+import { printed } from "./printed.ts";
 import { LIMIT } from "./wait.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
@@ -21,7 +22,7 @@ function machine() {
   };
   const vt = (...args: string[]) => {
     const r = Bun.spawnSync([process.execPath, CLI, ...args], { cwd: repo, env, stdout: "pipe", stderr: "pipe" });
-    return { code: r.exitCode, out: r.stdout.toString() + r.stderr.toString() };
+    return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
   };
   const version = (dir: string) => /vixtab-managed v(\d+\.\d+\.\d+)/.exec(readFileSync(join(dir, "vixtab-ticket", "SKILL.md"), "utf8"))?.[1];
   /** Another program as the installed CLI: a shim that writes skills of version 0.0.9. */
@@ -71,7 +72,7 @@ describe("the skills are those of the installed CLI", () => {
     const m = machine();
     m.installOld();
     m.vt("skills", "install", "--global");
-    const warning = () => JSON.parse(m.vt("doctor", "--json").out).filter((x: any) => x.name === "skills" && x.status === "WARN");
+    const warning = () => printed(m.vt("doctor", "--json")).filter((x: any) => x.name === "skills" && x.status === "WARN");
     expect(warning()).toEqual([]);
     // Never a plain `setup` here: it would add to the user's PATH.
     expect(m.vt("setup", "--bin", "--scope", "global").code).toBe(0);

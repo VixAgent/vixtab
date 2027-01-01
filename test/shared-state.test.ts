@@ -9,7 +9,9 @@ import { join } from "node:path";
 import { Locks, lockHooks } from "../src/core/locks.ts";
 import { appendLine, logHooks, rotatedFile } from "../src/core/phaselog.ts";
 import { progressDir, progressHooks, readProgress } from "../src/core/progress.ts";
-import { fileHooks, writeAtomic } from "../src/core/util.ts";
+import { emitEvent } from "../src/core/events.ts";
+import { VixError, fileHooks, native, writeAtomic } from "../src/core/util.ts";
+import { platform } from "../src/platform/index.ts";
 import { LIMIT } from "./wait.ts";
 
 const tmp = (p: string) => mkdtempSync(join(tmpdir(), `vixtab-${p}-`));
@@ -20,10 +22,14 @@ async function deadPid(): Promise<number> {
 }
 /** Make a path look `s` seconds old. */
 const age = (p: string, s: number) => utimesSync(p, new Date(Date.now() - s * 1000), new Date(Date.now() - s * 1000));
+/** Longer ago (s) than a lock that names nobody is left to its taker, and since the machine was started: before that every writer is gone. */
+const LONG = () => Math.min(3600, (10 + uptime()) / 2);
 
 afterEach(() => {
   delete lockHooks.created;
   delete lockHooks.beforeRemove;
+  delete lockHooks.write;
+  delete lockHooks.link;
   delete progressHooks.beforeRemove;
   delete logHooks.beforeRotate;
 });
@@ -87,19 +93,132 @@ new Locks(process.argv.at(-1)).tryTake("x", "killed");`;
     r!();
   }, LIMIT);
 
-  test("an owner.json that names nobody is held until the machine has started again; none at all is filled after 10 s", () => {
+  const full = () => {
+    throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+  };
+  const noLinks = () => {
+    throw Object.assign(new Error("EPERM: operation not permitted, link"), { code: "EPERM" });
+  };
+
+  for (const [where, link] of [["", undefined], [" (a drive without hard links)", noLinks]] as const)
+    test(`a lock whose owner cannot be written is not taken: the error says why, nothing is left, the next caller gets it${where}`, () => {
+      const L = new Locks(tmp("locks"));
+      let wrote: string[] = [];
+      lockHooks.link = link;
+      lockHooks.write = (file) => {
+        expect(readFileSync(file, "utf8")).toBe(""); // it is there, without a word in it: what a full drive leaves
+        wrote.push(file);
+        if (wrote.length === (link ? 2 : 1)) full(); // without hard links the file next to the folder goes in, the owner's own does not
+      };
+      let said: any;
+      try {
+        L.tryTake("x", "me");
+      } catch (e) {
+        said = e;
+      }
+      expect([said?.message, said?.cause?.code]).toEqual([`the lock x cannot be taken in ${native(L.dir)}: ENOSPC: no space left on device, write`, "ENOSPC"]);
+      expect([wrote.length, readdirSync(L.dir)]).toEqual([link ? 2 : 1, []]);
+      const r = L.tryTake("x", "me")!;
+      expect(L.owner("x")?.note).toBe("me");
+      r();
+      // The folder of another taker, which never put its owner in, is not this one's to remove.
+      mkdirSync(L.path("x"));
+      age(L.path("x"), 20);
+      wrote = [];
+      expect(() => L.tryTake("x", "me")).toThrow(/ENOSPC/);
+      expect([readdirSync(L.dir), readdirSync(L.path("x"))]).toEqual([["x.lock"], []]);
+    });
+
+  test("a lock and a place in line whose folder cannot be made: the same words, no stack trace", () => {
+    const at = join(tmp("locks"), "locks"), L = new Locks(at);
+    writeFileSync(at, ""); // a file where the folder of the locks goes
+    for (const f of [() => L.tryTake("x"), () => L.standInLine("x")]) expect(f).toThrow(VixError);
+    for (const f of [() => L.tryTake("x"), () => L.standInLine("x")]) expect(f).toThrow(`the lock x cannot be taken in ${native(at)}: E`);
+  });
+
+  test("a refusal that passes (Windows: another program has the file open) is tried again; what a holder tells of itself, or a line that cannot be listed, has the lock's name in its error", () => {
+    const L = new Locks(tmp("locks"));
+    let refused = 0;
+    lockHooks.write = () => {
+      if (refused++ < 2) throw Object.assign(new Error("EBUSY: resource busy or locked, write"), { code: "EBUSY" });
+    };
+    const hold = L.tryTake("x", "me")!;
+    expect([refused, L.owner("x")?.note, readdirSync(L.dir)]).toEqual([3, "me", ["x.lock"]]);
+    const rename = fileHooks.rename;
+    fileHooks.rename = full;
+    try {
+      expect(() => hold.tell({ note: "more" })).toThrow(`the lock x cannot be taken in ${native(L.dir)}: ENOSPC`);
+    } finally {
+      fileHooks.rename = rename;
+    }
+    expect(L.owner("x")?.note).toBe("me");
+    hold();
+    writeFileSync(L.queueDir("x"), ""); // a file where the folder of the line goes
+    expect(() => L.waiters("x")).toThrow(`the lock x cannot be taken in ${native(L.dir)}: E`);
+  });
+
+  test("a drive that says only when the file is closed that it had no room: nothing is left there either", async () => {
+    const L = new Locks(tmp("locks"));
+    // In a process of its own: whoever mocks node:fs does so for every test file that runs in the same one.
+    const code = `const { mock } = await import("bun:test"), real = { ...(await import("node:fs")) }, dir = process.argv.at(-1);
+let left = 0;
+mock.module("node:fs", () => ({ ...real, closeSync: (fd) => { real.closeSync(fd); if (left && !--left) throw Object.assign(new Error("ENOSPC: no space left on device, close"), { code: "ENOSPC" }); } }));
+const { Locks, lockHooks } = await import(${JSON.stringify(join(import.meta.dir, "../src/core/locks.ts"))}), L = new Locks(dir), said = [];
+for (const bare of [false, true]) {
+  if (bare) lockHooks.link = () => { throw Object.assign(new Error("no links"), { code: "EPERM" }); };
+  left = bare ? 2 : 1; // the file next to the folder, or the owner's own
+  try { said.push(!!L.tryTake("x")); } catch (e) { said.push(e.cause?.code); }
+  said.push(real.readdirSync(dir).length, !!L.tryTake("x")?.() );
+}
+console.log(JSON.stringify(said));`;
+    const p = Bun.spawn([process.execPath, "-e", code, L.dir], { stdout: "pipe", stderr: "inherit" });
+    expect(JSON.parse(await new Response(p.stdout).text())).toEqual(["ENOSPC", 0, false, "ENOSPC", 0, false]);
+    expect(readdirSync(L.dir)).toEqual([]);
+  }, LIMIT);
+
+  test("a clock that was set back since does not keep a lock that names nobody", () => {
+    const L = new Locks(tmp("locks")), d = L.path("x"), file = join(d, "owner.json");
+    for (const own of [true, false]) {
+      mkdirSync(d);
+      if (own) writeFileSync(file, "");
+      const at = (s: number) => [d, ...(own ? [file] : [])].forEach((p) => age(p, s));
+      at(-5);
+      expect(L.tryTake("x", "me")).toBeNull();
+      at(-3600);
+      L.tryTake("x", "me")!();
+    }
+  });
+
+  test("a full drive costs an event, not the wait for its lock, and not the next event", () => {
+    const home = tmp("events"), h = { home, locks: join(home, "locks") }, t0 = Date.now();
+    lockHooks.write = full;
+    expect(emitEvent(h, "claimed", "T-001")).toBeNull();
+    delete lockHooks.write;
+    expect(emitEvent(h, "claimed", "T-002")).toMatchObject({ seq: 1, id: "T-002" });
+    expect(Date.now() - t0).toBeLessThan(10_000);
+  });
+
+  test("an owner.json that names nobody is left to its writer for 10 s, whatever the system says of it, then held while a process has it open for writing", () => {
     const L = new Locks(tmp("locks"));
     const d = L.path("x"), file = join(d, "owner.json");
     for (const text of ["", '{"pid": 12', "null", "\0\0\0\0"]) {
       mkdirSync(d, { recursive: true });
       writeFileSync(file, text);
-      age(d, 3600);
-      expect([L.tryTake("x", "me"), readFileSync(file, "utf8"), L.unreadable("x")]).toEqual([null, text, true]);
-      age(file, uptime() + 60);
+      age(d, LONG());
+      // Linux shows a new file a moment before it counts the process that is making it: nobody writes it, by what it says.
+      expect([platform.nobodyWrites(file), L.tryTake("x", "me"), L.unreadable("x")]).toEqual([true, null, "held"]);
+      age(file, LONG());
+      const writer = openSync(file, "r+");
+      expect([L.tryTake("x", "me"), readFileSync(file, "utf8"), L.unreadable("x")]).toEqual([null, text, "held"]);
+      closeSync(writer);
+      const reader = openSync(file, "r"); // whoever only reads it is no writer
+      expect(L.unreadable("x")).toBe("left");
       const r = L.tryTake("x", "me")!;
-      expect([L.owner("x")?.note, L.unreadable("x")]).toEqual(["me", false]);
+      closeSync(reader);
+      expect([L.owner("x")?.note, L.unreadable("x")]).toEqual(["me", null]);
       r();
     }
+    expect(readdirSync(L.dir).filter((n) => n.startsWith("x."))).toEqual([]);
     mkdirSync(d);
     expect(L.tryTake("x", "me")).toBeNull();
     age(d, 20);
@@ -107,6 +226,80 @@ new Locks(process.argv.at(-1)).tryTake("x", "killed");`;
     expect(L.owner("x")?.note).toBe("me");
     r();
   });
+
+  test("where the system cannot say who writes, an owner.json that names nobody is held until the machine has started again", () => {
+    const L = new Locks(tmp("locks")), file = join(L.path("x"), "owner.json"), asked = platform.nobodyWrites;
+    mkdirSync(L.path("x"), { recursive: true });
+    writeFileSync(file, "");
+    age(file, LONG());
+    platform.nobodyWrites = () => false;
+    try {
+      expect(L.tryTake("x", "me")).toBeNull();
+      age(file, uptime() + 60);
+      L.tryTake("x", "me")!();
+    } finally {
+      platform.nobodyWrites = asked;
+    }
+  });
+
+  test("an owner that is written between the 2 looks at it keeps its lock", () => {
+    const L = new Locks(tmp("locks")), file = join(L.path("x"), "owner.json"), asked = platform.nobodyWrites;
+    mkdirSync(L.path("x"), { recursive: true });
+    writeFileSync(file, "");
+    age(file, LONG());
+    platform.nobodyWrites = (f) => {
+      writeFileSync(file, JSON.stringify({ pid: process.pid, host: hostname(), at: "", note: "late" })); // its writer was at the last word
+      return asked(f);
+    };
+    try {
+      expect(L.tryTake("x", "me")).toBeNull();
+    } finally {
+      platform.nobodyWrites = asked;
+    }
+    expect(L.owner("x")?.note).toBe("late");
+  });
+
+  /** A process that takes x and is slow at it: it says "writes" when its owner.json is there and empty, goes on at a line on stdin, says what it got, lets go at the next line. */
+  const slow = (how: string, dir: string) => {
+    const code = `const fs = require("node:fs"), { join } = require("node:path"), dir = process.argv.at(-1), lines = console[Symbol.asyncIterator]();
+${how}
+console.log("got " + !!got); await lines.next(); got?.(); process.exit(0);`;
+    const p = Bun.spawn([process.execPath, "-e", code, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" }), out = p.stdout.getReader();
+    const next = () => (p.stdin.write("\n"), p.stdin.flush());
+    return { p, next, said: async () => new TextDecoder().decode((await out.read()).value).trim() };
+  };
+  const SLOW_NEW = `const { Locks, lockHooks } = await import(${JSON.stringify(join(import.meta.dir, "../src/core/locks.ts"))}), wait = new Int32Array(new SharedArrayBuffer(4));
+lockHooks.link = () => { throw Object.assign(new Error("no links"), { code: "EPERM" }); };
+lockHooks.write = (file) => { if (file.endsWith("owner.json")) { console.log("writes"); fs.readSync(0, Buffer.alloc(1)); } };
+const got = new Locks(dir).tryTake("x", "slow");`;
+  const SLOW_OLD = `fs.mkdirSync(join(dir, "x.lock"));
+const fd = fs.openSync(join(dir, "x.lock", "owner.json"), "w");
+console.log("writes"); fs.readSync(0, Buffer.alloc(1));
+fs.writeSync(fd, JSON.stringify({ pid: process.pid, host: require("node:os").hostname(), at: "", note: "slow" })); fs.closeSync(fd);
+const got = () => fs.rmSync(join(dir, "x.lock"), { recursive: true });`;
+  for (const [what, how] of [["this vixtab, on a drive without hard links", SLOW_NEW], ["an older one", SLOW_OLD]] as const)
+    test(`a taker that is slow to write its owner keeps the lock, however long it takes; one that ends there does not (${what})`, async () => {
+      const L = new Locks(tmp("locks")), d = L.path("x"), a = slow(how, L.dir);
+      const old = () => [d, join(d, "owner.json")].forEach((p) => age(p, LONG()));
+      expect(await a.said()).toBe("writes");
+      old();
+      expect([L.tryTake("x", "me"), L.unreadable("x")]).toEqual([null, "held"]);
+      a.next();
+      expect(await a.said()).toBe("got true");
+      expect([L.tryTake("x", "me"), L.owner("x")?.note]).toEqual([null, "slow"]);
+      a.next();
+      await a.p.exited;
+      L.tryTake("x", "me")!();
+      const b = slow(how, L.dir);
+      expect(await b.said()).toBe("writes");
+      old();
+      expect(L.tryTake("x", "me")).toBeNull();
+      b.p.kill("SIGKILL");
+      await b.p.exited;
+      const r = L.tryTake("x", "me")!;
+      expect(L.owner("x")?.note).toBe("me");
+      r();
+    }, LIMIT);
 
   test("a taken lock holds its owner and nothing else; release leaves another one's lock alone", () => {
     const L = new Locks(tmp("locks"));
@@ -180,7 +373,11 @@ const tryTake = (name, note) => {
 };`;
   const NEW = `const { Locks } = await import(${JSON.stringify(join(import.meta.dir, "../src/core/locks.ts"))});
 const L = new Locks(dir), tryTake = (name, note) => L.tryTake(name, note);`;
-  for (const [what, kinds] of [["6 processes", [NEW, NEW, NEW, NEW, NEW, NEW]], ["3 of them an older vixtab", [NEW, OLD, NEW, OLD, NEW, OLD]]] as const)
+  /** The same on a drive without hard links, where the owner's file is there before its words are. */
+  const BARE = NEW.replace("{ Locks }", "{ Locks, lockHooks }") + `
+lockHooks.link = () => { throw Object.assign(new Error("no links"), { code: "EPERM" }); };
+lockHooks.write = (file) => { if (file.endsWith("owner.json")) Bun.sleepSync(Math.random() * 4); };`;
+  for (const [what, kinds] of [["6 processes", [NEW, NEW, NEW, NEW, NEW, NEW]], ["3 of them an older vixtab", [NEW, OLD, NEW, OLD, NEW, OLD]], ["without hard links", [BARE, BARE, BARE, BARE, BARE, BARE]]] as const)
     test(`many processes on one lock, each killed at last while it holds it: never 2 holders (${what})`, async () => {
       const L = new Locks(tmp("locks")), log = join(L.dir, "log");
       // Each takes the lock again and again and writes "+" and "-" around its turn; in its last turn it is killed holding the lock.

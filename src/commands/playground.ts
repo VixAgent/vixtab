@@ -55,7 +55,7 @@ function stableSelf(): string {
   return existsSync(installed) ? JSON.stringify(norm(installed)) : selfLine();
 }
 
-export function createPlayground(dir: string, quiet = false): string {
+export async function createPlayground(dir: string, quiet = false): Promise<string> {
   dir = norm(resolve(dir));
   if (existsSync(dir) && readdirSync(dir).length) fail(`${native(dir)} already exists (vixtab playground reset ${native(dir)} recreates it)`, 2);
   mkdirSync(dir, { recursive: true });
@@ -94,7 +94,7 @@ export function createPlayground(dir: string, quiet = false): string {
     tickets[file] = renderTicket(id, t.title, { area: t.area, after: t.after, body: t.body });
     board = addRow(board, { id, file, title: t.title, after: t.after });
   });
-  createBoard(c, { ...tickets, "README.md": board });
+  await createBoard(c, { ...tickets, "README.md": board });
   // The playground's Claude sessions need the skills (global copies, or the playground's own); the scripted demo runs no Claude.
   if (!quiet) ensureSkillsFor(project);
   if (!quiet) {
@@ -156,7 +156,7 @@ export async function demoBoard(dir: string | undefined, keep: boolean): Promise
   process.env.VIXTAB_MERGE_HEAVY = "0";
   const root = dir ? norm(resolve(dir)) : norm(mkdtempSync(join(tmpdir(), "vixtab-demo-")));
   if (dir && existsSync(root)) rmSync(root, { recursive: true, force: true });
-  const P = createPlayground(root, true);
+  const P = await createPlayground(root, true);
   const home = loadConfig(P).home, B = `${home}/board`, wt = (id: string) => `${home}/wt-${id}`;
   const results: [string, boolean][] = [];
   let n = 0;
@@ -327,7 +327,7 @@ export async function demoBoard(dir: string | undefined, keep: boolean): Promise
 
 async function demoTabs(dir: string, trust: boolean): Promise<void> {
   const P = join(dir, "project");
-  if (!existsSync(P)) createPlayground(dir);
+  if (!existsSync(P)) await createPlayground(dir);
   // Claude Code opens only sessions of the window's own folder: the demo runs in a window that has the playground open.
   let win = windows().find((w) => w.folders.some((f) => samePath(f, P)))?.pid ?? null;
   if (!win) {
@@ -396,7 +396,7 @@ export async function playground(argv: string[]): Promise<void> {
   const a = parseArgs(rest, specOf(argv, OPTIONS));
   switch (action) {
     case "create":
-      createPlayground(a._[0] ?? defaultDir());
+      await createPlayground(a._[0] ?? defaultDir());
       return;
     case "reset":
     case "remove": {
@@ -404,7 +404,7 @@ export async function playground(argv: string[]): Promise<void> {
       if (!existsSync(join(dir, "origin.git"))) fail(`${native(dir)} is not a VixTab playground`, 2);
       run([...self, "procs", "kill", dir]);
       rmSync(dir, { recursive: true, force: true });
-      if (action === "reset") createPlayground(dir);
+      if (action === "reset") await createPlayground(dir);
       else console.log(`Removed ${native(dir)}.`);
       return;
     }

@@ -7,6 +7,7 @@ import { addRow, boardReadme, renderTicket } from "../src/core/board.ts";
 import { commitOnBoard } from "../src/core/boardstore.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { cli, concurrent, e2e, inOrder } from "./e2e.ts";
+import { printed } from "./printed.ts";
 import { startsOf } from "./starts.ts";
 
 // No user identity anywhere (board commits fall back to VixTab's own), isolated Claude config and VixTab prefs.
@@ -50,11 +51,11 @@ describe("private board", () => {
     expect(n.out).toMatch(/^id=T-001 file=.*T-001-first\.md$/m);
     expect((await vt(P, "ticket", "new", "Second", "--after", "T-001", "--model", "sonnet")).out).toMatch(/^id=T-002 /m);
     expect(readFileSync(join(B, "T-002-second.md"), "utf8")).toContain("- **Model:** sonnet");
-    const list = JSON.parse((await vt(P, "ticket", "list", "--json")).out);
+    const list = printed(await vt(P, "ticket", "list", "--json"));
     expect(list.map((t: any) => [t.id, t.status, t.after])).toEqual([["T-001", "☐ TODO", []], ["T-002", "☐ TODO", ["T-001"]]]);
     expect((await vt(P, "ticket", "ready")).out).toMatch(/^ready: T-001$/m);
     expect((await vt(P, "ticket", "ask", "T-001", "Stock or water?")).code).toBe(0);
-    expect(JSON.parse((await vt(P, "ticket", "list", "--json")).out)[0].status).toBe("❓ ASK (unknown)");
+    expect(printed(await vt(P, "ticket", "list", "--json"))[0].status).toBe("❓ ASK (unknown)");
     expect((await vt(P, "ticket", "answer", "T-001", "Stock.")).code).toBe(0);
     expect((await vt(P, "ticket", "show", "T-001", "--questions")).out).toMatch(/Stock or water\?[\s\S]*\*\*A \(.*\):\*\* Stock\./);
     expect((await vt(P, "ticket", "release", "T-001")).code).toBe(0);
@@ -116,7 +117,7 @@ describe("private board", () => {
   step("status --json reports the private board, and no legacy warning is printed", async () => {
     const { P } = await at();
     const r = await vt(P, "status", "--json", "--offline");
-    const board = JSON.parse(r.out).board;
+    const board = printed(r).board;
     expect(board).toMatchObject({ state: "ok", kind: "private", total: 2, open: 2 });
     expect(r.err).not.toContain("Warning");
     expect((await vt(P, "ticket", "list")).err).not.toContain("Warning");
@@ -146,7 +147,7 @@ describe("legacy board on main", () => {
     const P = await made();
     const r = await vt(P, "ticket", "list", "--json");
     expect(r.code).toBe(0);
-    expect(JSON.parse(r.out).map((t: any) => t.id)).toEqual(["T-001"]);
+    expect(printed(r).map((t: any) => t.id)).toEqual(["T-001"]);
     expect(r.err.match(/this board is on origin\/main, published with your code: vixtab board migrate/g)?.length).toBe(1);
     const n = await vt(P, "ticket", "new", "Second");
     expect(n.out).toMatch(/^id=T-002 file=tickets\/T-002-second\.md$/m);
@@ -160,10 +161,10 @@ describe("legacy board on main", () => {
   step("status and doctor say it; init does not create a private board next to it", async () => {
     const P = await made();
     const s = await vt(P, "status", "--json", "--offline");
-    expect(JSON.parse(s.out).board).toMatchObject({ state: "ok", kind: "legacy", path: "tickets/README.md", total: 2 });
-    expect(JSON.parse(s.out).board.warning).toContain("vixtab board migrate");
+    expect(printed(s).board).toMatchObject({ state: "ok", kind: "legacy", path: "tickets/README.md", total: 2 });
+    expect(printed(s).board.warning).toContain("vixtab board migrate");
     expect(s.err).not.toContain("Warning");
-    const d = JSON.parse((await vt(P, "doctor", "--json")).out).find((x: any) => x.name === "board");
+    const d = printed(await vt(P, "doctor", "--json")).find((x: any) => x.name === "board");
     expect(d).toMatchObject({ status: "WARN", fix: "vixtab board migrate" });
     const i = await vt(P, "init");
     expect(i.out).toContain("Already initialized: this board is on origin/main");
@@ -275,10 +276,10 @@ describe("board migrate", () => {
     expect(existsSync(join(P, "tickets"))).toBe(false);
     const list = await vt(P, "ticket", "list", "--json");
     expect(list.err).toBe("");
-    expect(JSON.parse(list.out).map((t: any) => t.id)).toEqual(["T-001", "T-002"]);
+    expect(printed(list).map((t: any) => t.id)).toEqual(["T-001", "T-002"]);
     expect((await vt(P, "ticket", "new", "Third")).out).toMatch(/^id=T-003 file=.*T-003-third\.md$/m);
     expect(await git(B, "log", "-1", "--format=%s")).toBe("tickets: add Third\n");
-    expect(JSON.parse((await vt(P, "status", "--json", "--offline")).out).board).toMatchObject({ kind: "private", total: 3 });
+    expect(printed(await vt(P, "status", "--json", "--offline")).board).toMatchObject({ kind: "private", total: 3 });
     expect(await mainFiles(P)).toEqual(["README.md", "src/app.ts"]);
   });
 
@@ -362,7 +363,7 @@ describe("ids and branches from an outside system", () => {
     expect(again.err).toContain("JOB-12 already exists");
     expect((await vt(P, "ticket", "new", "Bad", "--id", "job-12")).code).toBe(2);
     expect((await vt(P, "ticket", "new", "Second", "--after", "JOB-12")).out).toMatch(/^id=T-002 /m);
-    const list = JSON.parse((await vt(P, "ticket", "list", "--json")).out);
+    const list = printed(await vt(P, "ticket", "list", "--json"));
     expect(list.map((t: any) => [t.id, t.after])).toEqual([["T-001", []], ["JOB-12", []], ["T-002", ["JOB-12"]]]);
     expect((await vt(P, "ticket", "list")).out).toMatch(/^JOB-12 +☐ TODO +— +Job twelve$/m);
     expect((await vt(P, "ticket", "show", "JOB-12")).out).toContain("# JOB-12: Job twelve");
@@ -380,7 +381,7 @@ describe("ids and branches from an outside system", () => {
     expect(JSON.parse(readFileSync(join(home, "locks", "tickets", "JOB-12", "claim.json"), "utf8")).branch).toBe("job/abc-12");
     expect(readFileSync(join(B, "JOB-12-job-twelve.md"), "utf8")).toContain("branch `job/abc-12`");
     expect(readFileSync(join(W, ".vixtab.env"), "utf8")).toContain('VIXTAB_TICKET="JOB-12"');
-    expect(JSON.parse((await vt(P, "ticket", "list", "--json")).out)[1]).toMatchObject({ id: "JOB-12", status: "⏳ DOING (runner)", holder: "runner" });
+    expect(printed(await vt(P, "ticket", "list", "--json"))[1]).toMatchObject({ id: "JOB-12", status: "⏳ DOING (runner)", holder: "runner" });
     const moved = await vt(P, "ticket", "claim", "JOB-12", "--takeover", "--branch", "other");
     expect(moved.code).toBe(2);
     expect(moved.err).toContain("is on branch job/abc-12");
@@ -398,7 +399,7 @@ describe("ids and branches from an outside system", () => {
     expect(d.out).toContain("Removed worktree and branch job/abc-12.");
     expect(existsSync(W)).toBe(false);
     expect(await git(P, "branch", "--list", "job/abc-12")).toBe("");
-    expect(JSON.parse((await vt(P, "ticket", "list", "--json")).out)[1].status).toBe("✅ DONE (runner)");
+    expect(printed(await vt(P, "ticket", "list", "--json"))[1].status).toBe("✅ DONE (runner)");
   });
 
   step("a branch the remote already has: the worktree continues it; own ids keep vixtab/<id> from main", async () => {
@@ -427,6 +428,17 @@ describe("ids and branches from an outside system", () => {
     expect(again.code).toBe(0);
     expect(again.out).toContain("Took over JOB-7 for next.");
     expect(again.out).toContain("(branch job/old-7)");
-    expect(JSON.parse(readFileSync(join(home, "locks", "tickets", "JOB-7", "claim.json"), "utf8")).branch).toBe("job/old-7");
+    const claim = () => JSON.parse(readFileSync(join(home, "locks", "tickets", "JOB-7", "claim.json"), "utf8")), held = claim();
+    expect([held.session, held.branch]).toEqual(["next", "job/old-7"]);
+    // A takeover that fails leaves the claim with whoever had it.
+    await git(P, "worktree", "remove", "--force", join(home, "wt-JOB-7"));
+    expect((await vt(P, "ticket", "claim", "JOB-7", "--takeover", "--as", "third", "--branch", "job/new-7", "--from", "no-such-ref")).code).toBe(2);
+    expect(claim()).toEqual(held);
+    // …and does not take it from a third one that has taken over meanwhile: here while the command asks the remote.
+    const third = JSON.stringify({ ...held, session: "meanwhile" }), its = join(home, "locks", "tickets", "JOB-7", "claim.json").replace(/\\/g, "/");
+    await git(P, "config", "remote.origin.uploadpack", `f() { printf '%s' '${third}' > '${its}'; git-upload-pack "$@"; }; f`);
+    expect((await vt(P, "ticket", "claim", "JOB-7", "--takeover", "--as", "third", "--branch", "job/new-7", "--from", "no-such-ref")).code).toBe(2);
+    await git(P, "config", "--unset", "remote.origin.uploadpack");
+    expect(claim()).toEqual(JSON.parse(third));
   });
 });

@@ -68,10 +68,10 @@ export function unlockHalfMade(repo: string, W: string): boolean {
 /**
  * `git reset --keep to` in the worktree W, which is on commit `from`. Changes in the files that it would change make it fail. One before it that ended in the
  * middle has left just that: files that are as in `to` already. When each file is as one of the two commits has it, there is nobody's work to lose, and the
- * rest is brought along.
+ * rest is brought along. said: what git says when it cannot.
  */
-export async function resetKeep(W: string, from: string, to: string): Promise<boolean> {
-  const keep = () => git(W, "reset", "-q", "--keep", to).code === 0;
+export async function resetKeep(W: string, from: string, to: string, said: (text: string) => void = () => {}): Promise<boolean> {
+  const keep = () => ((r) => (r.code && said((r.err || r.out).trim()), r.code === 0))(git(W, "reset", "-q", "--keep", to));
   return keep() || ((await freeIndex(W)) && (keep() || (asOneOf(W, from, to) && git(W, "reset", "-q", "--hard", to).code === 0)));
 }
 /** Is each file of W, whose index is that of commit `from`, as `from` or as `to` has it, or not there? */

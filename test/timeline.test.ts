@@ -198,7 +198,7 @@ describe("the model", () => {
         ev(60, "handed-over", "T-001"), ev(50, "handed-over", "T-002"),
         ev(20, "merged", "T-001", { handed_over: "a", pushed_to: "origin/main", timings: { waitSlot: null, pre: 1500, waitLock: 900, locked: null, push: 60, total: 2400 } }),
         ev(20, "failed", "T-002", { returned: true, step: "merge", reason: "tests-failed", message: "Tests failed", timings: { waitSlot: null, pre: 1500, waitLock: 300, locked: null, push: null, total: 1800 } }),
-        ev(5, "handed-over", "T-003"),
+        ev(5, "handed-over", "T-003"), ev(4, "no-room", "T-003", { drive: "D:" }),
       ],
       phases: [phase("tests-pre", 45, 21), phase("push", 21, 20)],
       progress: [],

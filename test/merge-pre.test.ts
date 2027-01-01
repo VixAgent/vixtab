@@ -12,6 +12,7 @@ import { type Out, cli, concurrent, e2e, inOrder } from "./e2e.ts";
 import { STAY } from "./temp.ts";
 import { until } from "./wait.ts";
 import { DUR, re } from "./duration.ts";
+import { printed } from "./printed.ts";
 
 const { root, env, sh, git, vt, repo } = e2e("vixtab-mergepre-", {
   set: { VIXTAB_MERGE_HEAVY: "0" }, // merges start their tests without a heavy slot of the machine (merge-heavy.test.ts tests those)
@@ -228,7 +229,7 @@ describe("ticket merge: its test command", () => {
     const log = join(p.dir, "f2.log"), pids = join(p.dir, "f2.pids");
     const r = await sh([process.execPath, cli, "ticket", "finish", "T-006", "--json", ...gateCmd(log, "hang", pids)], p.P, { VIXTAB_MERGE_TEST_TIMEOUT: "2" });
     expect(r.code).toBe(3);
-    const j = JSON.parse(r.out);
+    const j = printed(r);
     expect(j).toMatchObject({ result: "tests-failed", timed_out: true, branch_pushed: true });
     expect(j.message).toMatch(/^Tests timed out after 2s — NOT pushed to main\./);
     expect(j.commits.map((x: { title: string }) => x.title)).toEqual(["work of T-006"]);

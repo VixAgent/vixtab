@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { PushNote } from "../src/core/handover.ts";
 import { concurrent } from "./e2e.ts";
 import { FILES, type Project, STEPS, handRepo, verified } from "./handrepo.ts";
+import { printed } from "./printed.ts";
 
 /** The worker is killed in the middle of the run of `unit`, whose test process then ends. */
 const killed = async (p: Project) => {
@@ -134,7 +135,7 @@ describe("a project whose home folder is reached through a link", () => {
     expect(p.log()).not.toContain("is not a worktree git knows");
     await p.ok("ticket", "release", loose.id);
     expect((await p.ok("worktree", "prune", "--dry-run")).out).toContain("No leftover worktrees");
-    expect(JSON.parse((await p.ok("worktree", "list", "--json")).out).worktrees.map((w: any) => [w.id, w.leftover]).sort()).toEqual([[null, false], [one.id, false], [other.id, false], [loose.id, false]].sort());
+    expect(printed(await p.ok("worktree", "list", "--json")).worktrees.map((w: any) => [w.id, w.leftover]).sort()).toEqual([[null, false], [one.id, false], [other.id, false], [loose.id, false]].sort());
   });
 
   concurrent("a ticket tested in its own worktree and red: the worktree is back on its branch", async () => {

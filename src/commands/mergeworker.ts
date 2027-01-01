@@ -6,7 +6,7 @@ import { STATUS } from "../core/board.ts";
 import { commitOnBoard } from "../core/boardstore.ts";
 import { holderOf, statusEdit } from "../core/claims.ts";
 import type { Config } from "../core/config.ts";
-import { type HandOver, type Returned, WORKER_LOCK, returnKey, startWorker, workWaits, workerLog } from "../core/handover.ts";
+import { type HandOver, type Returned, WORKER_LOCK, readOutcome, returnKey, startWorker, workWaits, workerLog } from "../core/handover.ts";
 import { runOf } from "../core/headless-runs.ts";
 import { LongRun } from "../core/longrun.ts";
 import { native, sleep, today } from "../core/util.ts";
@@ -46,9 +46,10 @@ export async function mergeWorker(c: Config): Promise<void> {
       await mergeWork(c, {
         done: (id, W) => doneTicket(c, id, W, undefined, false, true),
         returned: async (h, o) => {
-          const who = holderOf(c, h.id), cell = STATUS.returned(who);
-          await commitOnBoard(c, `tickets: ${h.id} returned`, statusEdit(c, h.id, cell, `${cell} — ${o.message.split("\n")[0]} (${today()})`));
-          resumes.push(resumeReturned(c, h, o));
+          // It may be told late (a full drive): whoever has taken the ticket up meanwhile, or given it back, has said something newer.
+          const who = holderOf(c, h.id), cell = STATUS.returned(who), stands = () => readOutcome(c, h.id)?.at === o.at;
+          await commitOnBoard(c, `tickets: ${h.id} returned`, (read) => (stands() ? statusEdit(c, h.id, cell, `${cell} — ${o.message.split("\n")[0]} (${today()})`)(read) : null));
+          if (stands()) resumes.push(resumeReturned(c, h, o));
         },
       }, run);
     } finally {

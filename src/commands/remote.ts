@@ -19,7 +19,7 @@ import {
 } from "../core/remote.ts";
 import { git, run } from "../core/run.ts";
 import { isDone, readClaim } from "../core/claims.ts";
-import { excludeLocally } from "../core/ticketwt.ts";
+import { excludeFromGit } from "../core/exclude.ts";
 import { type Imported, droppedLine, importTranscript, transcriptText } from "../core/transcript.ts";
 import { selfArgv } from "../core/self.ts";
 import { VixError, fail, native, norm, nowIso, samePath, sleep, tidy } from "../core/util.ts";
@@ -725,7 +725,7 @@ async function open(a: Args, deps: RemoteDeps): Promise<void> {
   const W = ticketForJob(c, id, txt(job.title), body, branch, from);
   const lines = (await getLog(conn, id)).lines.slice(-50);
   writeFileSync(join(W, RESULT_FILE), resultText(job, conn, lines));
-  excludeLocally(W, RESULT_FILE);
+  excludeFromGit(W, RESULT_FILE);
   const on = git(W, "symbolic-ref", "-q", "--short", "HEAD").out.trim();
   console.log(`worktree=${native(W)} branch=${on} result=${native(join(W, RESULT_FILE))}`);
   if (has(a, "no-tab")) return void console.log("(no tab: --no-tab)");

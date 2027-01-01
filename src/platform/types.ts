@@ -88,6 +88,8 @@ export interface Platform {
    * changed: an entry of it was added, deleted or renamed. Throws when it cannot be read.
    */
   folder(dir: string, each: (e: FolderEntry) => void): number;
+  /** No process has this file open for writing. false: one has, or the system does not say (a file that is not this user's, some network drives). */
+  nobodyWrites(file: string): boolean;
   /**
    * Every process (Linux: this user's), with its command line and working directory; throws when they cannot be listed. For a
    * process's ancestors alone, ancestorPids is cheaper.

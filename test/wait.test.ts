@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { platform } from "../src/platform/index.ts";
 import { STAY } from "./temp.ts";
 import { LIMIT, stillWaits, until, waits } from "./wait.ts";
 
@@ -45,6 +46,17 @@ test.concurrent("somebody is there and nothing moves", async () => {
   expect(await why(until("the file", () => false, { pids: () => [p.pid] }, 6000))).toMatch(/^nothing has moved for \d+ s: the file /);
   expect(await why(until("the file", () => false, undefined, 100))).toMatch(/^not within 0\.1 s: the file /);
   p.kill();
+}, LIMIT);
+
+test("a look at the processes that takes long is 1 look all the same: that nobody was there says nothing yet", async () => {
+  const real = platform.processes, dir = folder("slow");
+  let looks = 0;
+  platform.processes = () => (looks++ || Bun.sleepSync(8000), []); // a busy machine: with the wait before it, longer than nobody may be there
+  try {
+    expect(await why(until("the file", () => looks > 1, { dir }))).toBe("it came");
+  } finally {
+    platform.processes = real;
+  }
 }, LIMIT);
 
 test("the error of a time limit names the waits of that test", async () => {

@@ -338,12 +338,14 @@ async function pickFolder() {
 // of git). The CLI saves the choice in ~/.vixtab/config.json; the setting wins when the user has set it explicitly.
 const needsSetup = () => !(fs.existsSync(INSTALLED) || fs.existsSync(path.join(os.homedir(), ".vixtab", "bin", "vixtab")));
 const PREFS = path.join(os.homedir(), ".vixtab", "config.json");
+/** A JSON file that a person edits, as the CLI reads it: without the byte order mark that some editors put first. */
+const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
 function scope() {
   const s = vscode.workspace.getConfiguration("vixtab").inspect("skillsScope");
   const explicit = (s && s.globalValue) || null; // for every project: not what a repository's .vscode/settings.json says
   if (explicit) return explicit === "perProject" ? "project" : "global";
   try {
-    const saved = JSON.parse(fs.readFileSync(PREFS, "utf8")).skillsScope;
+    const saved = readJson(PREFS).skillsScope;
     if (saved === "project" || saved === "global") return saved;
   } catch {}
   return "global";
@@ -362,7 +364,7 @@ async function syncUsageLimit(announce) {
   if (n === null) return;
   let saved = null;
   try {
-    saved = JSON.parse(fs.readFileSync(PREFS, "utf8")).usageLimit;
+    saved = readJson(PREFS).usageLimit;
   } catch {}
   if (saved === n) return;
   const r = await runCli(["usage", "limit", String(n)], undefined, !announce);
@@ -658,7 +660,7 @@ function recordPrefix(r) {
   for (const dir of [r.project, r.home]) {
     if (!dir) continue;
     try {
-      const p = JSON.parse(fs.readFileSync(path.join(dir, "vixtab.config.json"), "utf8")).sessionPrefix;
+      const p = readJson(path.join(dir, "vixtab.config.json")).sessionPrefix;
       if (p) return p;
       break;
     } catch {}
@@ -718,10 +720,35 @@ const readReturned = () =>
   projectHomes().flatMap(({ home, repo }) => readRecords(path.join(home, "handover"), ".result.json").filter((o) => o.result === "returned" && typeof o.id === "string").map((o) => ({ ...o, home, project: repo })));
 /** "VixTab: T-003 came back from the merge — Tests failed (exit 1): test/c.test.ts". */
 const returnedText = (o) => `VixTab: ${o.id} came back from the merge — ${String(o.message || o.reason).split("\n")[0].replace(/ Output: .*$/, "")}`;
-/** Each return is said once on this machine: by the window that has the ticket's tab, else by one that has the project open. */
+/** The full drives that the merge workers of this window's projects wait for (<home>/handover/no-room, src/core/room.ts). */
+const readNoRoom = () =>
+  projectHomes().flatMap(({ home, repo }) => {
+    try {
+      const l = JSON.parse(fs.readFileSync(path.join(home, "handover", "no-room"), "utf8"));
+      const waits = Array.isArray(l.tickets) && l.tickets.some((id) => fs.existsSync(path.join(home, "handover", `${id}.json`))); // a worker that was stopped has left it
+      return waits && !l.brief && typeof l.text === "string" && typeof l.needs === "string" ? [{ ...l, home, project: repo }] : [];
+    } catch {
+      return [];
+    }
+  });
+/** "VixTab: no room on D: (312M free) — the merge of T-001, T-002 waits, and goes on by itself with 624M free". needs "": it was a write that was refused, which needs next to nothing, and is tried again. */
+const noRoomText = (l) => `VixTab: ${l.text} — the merge of ${l.tickets.join(", ")} waits, and ${l.needs ? `goes on by itself with ${l.needs} free` : "is tried again by itself"}`;
+/** Each return is said once on this machine: by the window that has the ticket's tab, else by one that has the project open. So is each full drive that the merges wait for. */
 function watchReturned(context) {
   const seen = new Set();
   const tick = () => {
+    for (const l of readNoRoom()) {
+      const key = [pathKey(l.home), "no-room", l.since];
+      if (seen.has(key.join("\n"))) continue;
+      seen.add(key.join("\n"));
+      setTimeout(async () => {
+        if (!markNotified(NOTIFIED, key, "no room\n")) return;
+        const what = "Show what can go";
+        if ((await vscode.window.showWarningMessage(noRoomText(l), what)) !== what) return;
+        out.show(true);
+        await runCli(["worktree", "prune", "--build", "--dry-run"], l.project || l.home);
+      }, vscode.window.state.focused ? 0 : 3000); // the window that is looked at says it
+    }
     for (const o of readReturned()) {
       const key = [pathKey(o.home), o.id, o.at], label = `${recordPrefix(o)}-${o.id}`;
       if (seen.has(key.join("\n"))) continue;
@@ -1989,4 +2016,4 @@ function deactivate() {
 }
 
 // tabs, progress, timeline: for the tests
-module.exports = { activate, deactivate, tabs: { closeTab }, progress: { readProgressRecords, progressLine, progressShort, progressFraction, progressBar, textBar, orderByActive, progressSummary, progressStatusText, progressTooltipLines, readReturned, returnedText }, timeline: { revealTab, TIMELINE_SINCE } };
+module.exports = { activate, deactivate, tabs: { closeTab }, progress: { readProgressRecords, progressLine, progressShort, progressFraction, progressBar, textBar, orderByActive, progressSummary, progressStatusText, progressTooltipLines, readReturned, returnedText, readNoRoom, noRoomText }, timeline: { revealTab, TIMELINE_SINCE } };

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.1 — 2026-12-31
+
+- **A full drive is no red test.** When a merge meets one, the tickets keep their places and a notification says which drive, what is free
+  and with how much the merges go on by themselves; *Show what can go* lists the build folders that nobody uses.
+- Settings files with a byte order mark at the start, as some editors and PowerShell write one, are read.
+
 ## 1.1.0 — 2026-12-30
 
 The first published 1.x release: it includes everything of 1.0.0 to 1.0.3 below, which were never released on their own.

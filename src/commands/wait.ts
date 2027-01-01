@@ -10,12 +10,13 @@ import { changedFilesOfActive, countQuestionsOnBoard, isDone, settled } from "..
 import { type Config, isId, loadConfig, sessionLabel } from "../core/config.ts";
 import { configNow, waitsForConfig } from "../core/confignow.ts";
 import { conversationsFor, lastOpened } from "../core/conversations.ts";
-import { ensureWorker, readHandOver, returnedOf } from "../core/handover.ts";
+import { ensureWorker, lackHere, readHandOver, returnedOf } from "../core/handover.ts";
 import { exitEvents, runsOf } from "../core/headless-runs.ts";
 import { fetchMain, mainSeen } from "../core/maingit.ts";
 import { alive } from "../core/proc.ts";
 import { git } from "../core/run.ts";
 import { type TabEvent, readTabLog } from "../core/tabs.ts";
+import { lackEvent, lackLine } from "../core/room.ts";
 import { fail, native, sameLabel, sleep } from "../core/util.ts";
 import { readVerify } from "../core/verifystate.ts";
 
@@ -23,7 +24,7 @@ export const HELP = `vixtab wait [--as <name>] [--every <seconds>] [--no-rebase]
 
 Exits as soon as there is at least one NEW event for the listed tickets, printing one per line:
   done <id>                      the ticket is ✅ DONE (worktree removed) — close its tab
-  returned <id> <reason> <log>   the merge worker gave the ticket back (tests-failed, conflict, timeout, out-of-memory, error), nothing of it is
+  returned <id> <reason> <log>   the merge worker gave the ticket back (tests-failed, conflict, timeout, out-of-memory, no-room, error), nothing of it is
                                  on main: its session fixes it and hands it over again (a headless one is resumed by itself)
   ask <id> #<n>                  the session asked question n (vixtab ticket show <id> --questions)
   gone <id> [<what helps>]       the session (pid given as <id>:<pid>) exited before finishing. While its tab or its conversation is still
@@ -38,6 +39,11 @@ Exits as soon as there is at least one NEW event for the listed tickets, printin
   main-red <commit> <id> <test>  the verification of main (vixtab verify) found a test that fails on main, broken by that
                                  commit of ticket <id> ("-": none is named; vixtab status says why). Fix it, or revert the
                                  commit. For orchestrators: not reported to --as <ticket id>
+  no-room <drive> <free>, goes on with <need>
+                                 the merge worker met a full drive. No ticket is at fault and none comes back: each keeps its place, and the
+                                 worker goes on by itself once so much is free, or "tries again by itself" after a write that was
+                                 refused. A person frees it (vixtab worktree prune --build shows with --dry-run what can go). For
+                                 orchestrators too; to --as <ticket id> it is only said while it waits
 Each event is reported once per --as name (default "orchestrator"), so several orchestrators do not swallow each other's events.
 Any session can use it: a ticket session that needs another ticket's result runs \`vixtab wait --as <its id> <other id>\`.
 `;
@@ -116,6 +122,9 @@ export function waitPass(c: Config, targets: WaitTarget[], name: string, o: { re
     const key = `main-red ${r.sha?.slice(0, 10) ?? "-"} ${r.ticket ?? "-"} ${r.unit || r.step} @${Date.parse(r.at)}`;
     if (!seen.has(key)) events.push(key);
   }
+  // So is room on a drive.
+  const lack = isId(c, name) ? null : lackHere(c), full = lack && !lack.brief && `no-room ${lackEvent(lack)} @${Date.parse(lack.since)}`;
+  if (full && !seen.has(full)) events.push(full);
   // The private board is read as it is: main is fetched for the rebase events (and for a legacy board) only.
   if (!o.rebase) syncBoard(c);
   else fetchMain(c);
@@ -152,7 +161,7 @@ export function waitPass(c: Config, targets: WaitTarget[], name: string, o: { re
   for (const e of events) if (!e.startsWith("rebase ")) st.seen.push(e);
   writeFileSync(file, JSON.stringify({ seen: [...new Set(st.seen)].slice(-2000), main: st.main }));
   if (!existsSync(file)) fail(`cannot write ${file}`);
-  return events.map((e) => e.replace(/^gone (\S+):\d+$/, (_, id) => `gone ${id}${whatHelps(c, id, log())}`).replace(/^((?:exit|main-red|returned) .+) @\d+$/, "$1"));
+  return events.map((e) => e.replace(/^gone (\S+):\d+$/, (_, id) => `gone ${id}${whatHelps(c, id, log())}`).replace(/^((?:exit|main-red|returned|no-room) .+) @\d+$/, "$1"));
 }
 
 export const OPTIONS: Options = {
@@ -170,13 +179,16 @@ export async function wait(argv: string[]): Promise<void> {
   if (!targets.length) return void console.log(HELP);
   const name = str(a, "as") ?? "orchestrator";
   const every = Math.max(5, Number(str(a, "every") ?? 30)) * 1000;
-  for (let told = ""; ; ) {
+  for (let told = "", since = ""; ; ) {
     const { not } = configNow(c);
     if (not !== told) console.error(not ? `  … ${waitsForConfig(not)}` : "  … the config can be used again");
     told = not;
     ensureWorker(c);
     const events = waitPass(c, targets, name, { rebase: !has(a, "no-rebase") });
     if (events.length) return void console.log(events.join("\n"));
+    const lack = lackHere(c);
+    if (lack && lack.since !== since) console.error(`  … ${lackLine(lack)}`);
+    since = lack?.since ?? "";
     await sleep(every);
   }
 }

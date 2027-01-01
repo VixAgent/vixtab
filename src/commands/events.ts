@@ -27,7 +27,7 @@ Every change of a ticket or session, one per line, from <home>/events.jsonl: { s
   done             ticket done: the worktree is gone, the tab can close (session; leftover: { files, bytes } when its
                    folder could not be deleted completely)
   failed           a merge (or the push of done, or ticket finish) failed: step, reason (conflict, tests-failed, timeout,
-                   out-of-memory, network, error), code, message; from the merge worker also returned: true (the ticket came back: fix it and
+                   out-of-memory, no-room (the ticket alone fills a drive; or ticket finish --push-branch met a full one), network, error), code, message; from the merge worker also returned: true (the ticket came back: fix it and
                    hand it over again), files (in conflict, or the red test files), with (the commits and tickets it conflicts
                    with, or was tested on), log (the red run's output), timings, cache and retried as for merged
   main-red         a test fails on main (vixtab verify): id (the ticket whose commit broke it, else the main branch), step,
@@ -38,6 +38,8 @@ Every change of a ticket or session, one per line, from <home>/events.jsonl: { s
                    passes (it is red in the verification's worktree on this very commit of main, which a merge has passed it on:
                    red there only), together (the test files that are red only beside the others of their run)
   main-green       a test that was red on main passes there again: step, test, commit
+  no-room          the merge worker met a full drive and waits: id (the first ticket of the batch), tickets (all of it), drive, free (bytes left),
+                   need (it goes on by itself once so much is free), what (the command), message. No ticket comes back
   exit             a headless session ended: code
   released         ticket release: session, reason, worktree_kept
 

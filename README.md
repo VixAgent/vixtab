@@ -304,7 +304,8 @@ is your decision, and VixTab never does it.
   `done` refuses (exit 2) while the ticket's branch has commits that are not on the fetched `main`, and exits 75 when `main`
   cannot be fetched; `done --force` marks the ticket done anyway, without a push, and keeps its branch.
 - Locks whose owner died (same host, pid gone) are taken over automatically, through a second lock so that two sessions cannot
-  both "repair" the same lock.
+  both "repair" the same lock. A lock that cannot be written (no room on its drive) is not taken: the command ends and says why.
+  One that was left without the name of its owner is taken over after 10 s, once no process has its file open for writing.
 
 ### The merge worker
 
@@ -323,9 +324,13 @@ starts the worker; it ends when nothing is left.
   tickets that finish while a run is on need that run and one more, not 5. Tickets handed over with different flags or test
   commands are not tested together.
 - **Quick tests before the hand-over**: only the test files that the ticket's own changes reach by imports or by [learned
-  dependencies](#verification-of-main). A step without `files` (a type check) joins when its last run took no longer than
-  those files do, or when they build on it ([`after`](#groups-and-fail-fast-order)). Red: not handed over. The batch runs
-  everything else that is due, so a session need not run the whole suite.
+  dependencies](#verification-of-main). A step without `files` (a type check) joins when they build on it
+  ([`after`](#groups-and-fail-fast-order)), or when it takes no longer than those files do: by its last time in this
+  worktree, and where it was never green here by the longest of its recent times and of its last run in a new worktree, as
+  what it builds is not here yet. The output says how many steps were left out for their time. Red: not handed over. The
+  batch runs everything else that is due, so a session need not run the whole suite. The quick tests run in the ticket's own
+  worktree, so what they build takes room on the disk there, for each ticket that is handed over at the same time: `after`
+  keeps builds out that a test file does not need.
 - **A red test sends one ticket back; the others go on.** The red files, and only those, run again alone: first with the
   whole batch, then with half of its tickets, and so on, until the ticket that made them red is known. The others are merged.
   A file that is green alone was red beside others, so that same run is made once more: the same files, in the same parts and
@@ -530,7 +535,8 @@ the batch did not touch.
   goes into `wait-slot` and the events' `waitSlot`. Tickets handed over while the batch waits for its slot ride along. The
   tests run at low CPU priority and are not memory-capped (a gate that passed before must not start failing): `"merge": {
   "mem": "8G" }` caps them with `heavy.cap`'s mechanism. A run that comes up against that cap and ends without a report is no red test: its
-  ticket comes back as `out-of-memory` ([memory caps](#configuration)). `--no-heavy`, `"merge": { "heavy": false }` or
+  ticket comes back as `out-of-memory` ([memory caps](#configuration)). A run that met a full drive is none either, and there the tickets
+  keep their places ([room on the drives](#room-on-the-drives)). `--no-heavy`, `"merge": { "heavy": false }` or
   `VIXTAB_MERGE_HEAVY=0` start at once. A project that declares `heavy.cpus` gets the CPUs its test run was granted in
   `VIXTAB_HEAVY_CPUS`. Do not wrap `ticket merge` in `vixtab heavy`; a `vixtab heavy` or a merge started inside a run that
   holds a slot (`VIXTAB_HEAVY_SLOT` names it) takes no second one and passes `VIXTAB_HEAVY_CPUS` through.
@@ -579,6 +585,64 @@ and says what stayed, with each failing path's error. `--build` also deletes the
 ⏳ DOING or ❓ ASK; only folders git ignores entirely). `--dry-run` prints what would go and the space it would free. The [gate
 worktree](#the-merge-worker) `wt-merge` is listed with its size and never removed, nor its build folders; `vixtab doctor`
 reports its size, last use and last setup. The one that VixTab 1.0 used, `wt-gate`, goes once no merge of that version runs.
+
+### Room on the drives
+
+Build folders fill a drive: each ticket's worktree has its own, and that of the gate worktree `wt-merge` stays, as a warm build is what
+makes a batch fast. Nobody cleans it: VixTab deletes no part of a build folder by itself, since only the build tool knows what it still needs.
+
+`vixtab status` and `vixtab doctor` have a `room` line: what is free on each drive that the project writes to (its worktrees, the temporary
+files, folders that the config's `"env"` or `CARGO_TARGET_DIR` name), how much of it went during the last batch, and the largest build
+folders (doctor and `worktree list` measure them, `status` shows what they found). It is a warning when less is free than went during the last
+batch, or when the merge worker waits for room:
+
+```
+$ vixtab status
+  room       Warning: less room on D: than went during the last batch. D: 6.2G free of 931G (worktrees; 9.8G went during the last batch); largest build folders, 2h ago: wt-merge 44G, wt-T-012 24G, wt-T-015 13G
+```
+
+**A full drive is no red test.** A run that ends red and met one did not finish: `Tests did not finish: no room on D: (312M free)`. Nothing of
+it is recorded, green or red, no test is called flaky, no ticket is looked for, and `main` is not listed as red. The tickets keep their places:
+the merge worker waits, says so in `status`, `gate status`, `ticket merge`, `vixtab wait` (`no-room D: 312M free, goes on with 624M`), the
+`no-room` event and a notification in VS Code, and **goes on by itself** once there is room: twice what was left, never less than went during
+the leanest of the last 5 batches, and twice what the try before had, so that few runs are made to find out how much it takes; never more than
+went during any of them. The same holds
+for the setup of the gate worktree, `merge.final`, git's own writes in a batch, a push to a remote that is a folder of this machine, and the files and locks of VixTab itself that cannot be written: the
+worker stays, and says that it waits as soon as that can be written. How much is missing there nobody can say, so it tries again by itself: after
+1 s, then after as long as it has waited so far, or as soon as twice as much is free. What was pushed already is marked done then, and what came back
+says so on the board. A ticket's own worktree in which git had to stop half way is on its branch again, as it was, once there is room; a file that its
+session has changed meanwhile is kept, the ticket comes back, and the message names the file. The verification of `main` waits for room in the same way
+(`vixtab verify status` says so) and is made again then; when that fills the drive too, though there was or may have been room enough, it says that it cannot tell, and whether a heavy run
+of somebody else was beside it. A ticket that waits for what it says keeps its place.
+Quick tests that met a full drive hand nothing over: hand over again once there is room.
+
+**A ticket that fills the drive by itself** holds nobody up. When the batch began with as much room as went during any of the last batches (while none is
+known: with more than half of the drive), waiting is no answer: its tickets are tested one at a time, after all others. One that
+fills the drive alone comes back with the reason `no-room`, and its message says how much was free. When heavy runs of others were beside it on that
+drive, or git or a run on `main` met the full drive, it is tried once more before that, and the message says so.
+While no batch is known and less was free, the tickets are tested one at a time as well when the drive is full 2 times in a row, or when as much is free again as the batch
+has left on it, but none comes back for that: as soon as one is through, it is known what a batch takes. When none is, all of them wait for twice as much room.
+
+- **How it is told.** By 2 things together: the system's own error is in the output (`ENOSPC`, on Windows the errors 112 and 39, by name, number or
+  words, also as git, SQLite and Microsoft's linker say it; the lines of source code that a test runner shows, `12 | …`, are not read), and by measurement the drive was short while it ran: less was left than went between 2 looks at it (2 a second), so it may have been full between
+  them, or the batch began with less than went during the leanest of the last ones. When not a single block was left of a drive that had some, that alone is enough. What ran
+  beside a run that met a full drive counts as not finished too.
+- **In doubt.** The words without a measured lack prove nothing: a test may print them, and a program that asks for all of its file at once is refused
+  before anything is gone. That doubt never helps a ticket and never blames `main`. A run with tickets is red then: that costs a second hand-over,
+  where the other mistake would keep all waiting. A run on `main` says nothing then: it excuses no ticket, and nothing of it is listed as red. There a
+  measured lack is enough as well, and so is a drive that began with less than went during any of the last batches: a red run while the drive was seen to be short says nothing, whatever it printed.
+- **What VixTab cannot see.** A build folder outside the worktree that no variable of the config's `"env"` names is looked at only once the error
+  names its path. What a command writes straight to your terminal or file (`vixtab cache run`, a step without `files` in `vixtab test`) is not read:
+  there only a drive with nothing left counts. A command that fills the drive and removes its file again between 2 looks, and says so in words of its own, is red, on `main` too, unless the drive began with
+  less than went during any of the last batches. `vixtab heavy` tells nothing about drives.
+
+What makes room:
+
+- `vixtab worktree prune --build` deletes the build folders of worktrees that nobody works in (`--dry-run` shows them first).
+- A step's [`after`](#groups-and-fail-fast-order) names the builds that it needs: what nothing due builds on is not built in `wt-merge`.
+- The build tool's own switch for what it keeps beside the result, for example `"env": { "CARGO_INCREMENTAL": "0" }` with Cargo.
+- A folder outside the worktrees (a shared `CARGO_TARGET_DIR`) and the inside of `wt-merge` are the project's to clean, with the build tool's own
+  command: `cargo clean` in `<home>/wt-merge` while no merge runs, for example. The next batch builds again what is gone.
 
 ## Resource gates
 
@@ -1290,7 +1354,8 @@ session=3f0c… name=T-004 pid=48211 label=VE-T-004 mode=headless model=default 
   then marks it done. Red tests push the ticket's branch anyway, for a look, and leave main and the ticket as they are (exit
   3); tests that ran past the time limit count as red (`tests-failed` with `"timed_out": true` and a message that starts
   `Tests timed out`, exit 3), and so do tests that ran out of memory under `merge.mem` (`"out_of_memory": true`, `Tests did not finish: out of
-  memory`); a rebase conflict leaves the worktree mid-rebase for a session that resolves it (exit 4).
+  memory`) and, with `--push-branch`, tests that met a full drive (`"no_room": true`, `Tests did not finish: no room on …`; without it the ticket
+  waits in its place); a rebase conflict leaves the worktree mid-rebase for a session that resolves it (exit 4).
   `--json` prints `{"result":"merged","id":"T-004","branch":"vixtab/T-004","commits":[{"sha":"…",
   "title":"…","files":["src/a.ts"],"added":12,"deleted":3}]}`; `result` is `merged`, `pushed`, `tests-failed` or `conflict`
   (`error`, with `message`, when it cannot start: exit 2 for no worktree, uncommitted changes or an empty Answer), and a merge
@@ -1375,9 +1440,10 @@ board's markdown. Every change of a ticket or session appends one JSON line:
 | `merged` | the merge worker put the ticket on main | `branch`, `commits` (SHAs as on main), `pushed_to`, `handed_over` (the commit that was given), `batch` (the tickets pushed together), `timings` (seconds, `null` for a step that did not run: `waitLock` from the hand-over until its batch began, `waitSlot`, `pre` the batch's tests, `locked` those under the merge lock, `push`, `total`; `setup`, `find` and `final` only when they ran); with `merge.select`, `selection` (`pre`, `locked`: `kind`, `reason`, `files`, and `packages`, `total` for `affected`); through the test cache, `cache` (`pre`, `locked`: `ran`, `cached` units, `null` for a phase without one); tests that failed as they do on `main`, `red_on_main`; after a retry of timeouts under load, `retried` (`[{ phase, step, file, test, limitMs, tookMs, cpuAvg, slowdown, signal, result }]`, `result` `passed` or `failed`; the short line `retried=2(passed)`) |
 | `pushed` | `ticket finish` pushed the ticket's branch, not main (`--push-branch`, or red tests) | `branch`, `pushed_to` |
 | `done` | `ticket done` finished: the worktree is gone, the tab can close | `session`; `leftover` (`{ files, bytes }`) when its folder could not be deleted completely |
-| `failed` | a merge (or the push of `done`, or `ticket finish`) failed | `step` (`merge`, `done`, `finish`), `reason` (`conflict`, `tests-failed`, `timeout`, `out-of-memory`, `network`, `error`), `code`, `message`; from the merge worker also `returned: true` (the ticket came back: fix it and hand it over again), `files` (in conflict, or the red test files), `with` (the commits and tickets it conflicts with, or was tested on), `log` (the red run's output), and `timings`, `selection`, `cache`, `retried` as for `merged` |
+| `failed` | a merge (or the push of `done`, or `ticket finish`) failed | `step` (`merge`, `done`, `finish`), `reason` (`conflict`, `tests-failed`, `timeout`, `out-of-memory`, `no-room` (the ticket alone fills a [drive](#room-on-the-drives), or its tests met a full one in `ticket finish --push-branch`), `network`, `error`), `code`, `message`; from the merge worker also `returned: true` (the ticket came back: fix it and hand it over again), `files` (in conflict, or the red test files), `with` (the commits and tickets it conflicts with, or was tested on), `log` (the red run's output), and `timings`, `selection`, `cache`, `retried` as for `merged` |
 | `exit` | a headless run ended (`session open --headless`, or a resume) | `code`, `reason` (`exited`, `out-of-memory`, `max-minutes`, `closed`, `failed`, `lost`), `label`, `session_id`, `pid`, `run`; `memory` (the cap, its peak, what raises it) when it ended red and had come up against `headless.mem`; `usage` (what claude said) when it stopped at the usage limit again |
 | `main-red` · `main-green` | the [verification of main](#verification-of-main) found a test red on `main` · it is green there again; `id` is the ticket whose commit it was, else the main branch | `step`, `test` (the file), `ticket`, `commit`; `main-red`: `tests` (the failed ones, `null` when not named, `[]` when the file did not end), `why` (`commit`, `no-commit`: red on the last good commit too, `no-base`: no earlier commit is known to pass it, `unsteady`), `title`, `good` (the last commit it passed on), `below` (a step it builds on was red there: what it says itself is not known), `over` (how many commits right before `commit` say nothing of it), `passes` (it is red in the verification's worktree on this very commit of `main`, which a merge has passed it on: red there only), `seen` (the commit it was found on), `learned` (paths), `together` (the test files that are red only beside the others of their run) |
+| `no-room` | the merge worker met a [full drive](#room-on-the-drives) and waits; no ticket comes back by that; `id` is the first ticket of the batch | `tickets` (all of it), `drive`, `free` (bytes left), `need` (it goes on once so many are free), `what` (the command), `message` |
 | `usage_wait` | a headless run stopped at the usage limit: it resumes by itself once the limit has reset | `label`, `session_id`, `run`, `text`, `resets_at` |
 | `released` | `ticket release` | `session`, `reason`, `worktree_kept` |
 
@@ -1456,7 +1522,7 @@ vixtab remote decline JOB-15 --reason "not now"     # or say you will not run it
 
 | Command | What it does |
 |---|---|
-| `vixtab setup` · `vixtab doctor [--brief]` | install CLI + skills · check everything, with the fix for each problem (also package caches on another volume, Rust builds per worktree, leftover worktrees, tests retried 3 times or more in 7 days) |
+| `vixtab setup` · `vixtab doctor [--brief]` | install CLI + skills · check everything, with the fix for each problem (also package caches on another volume, Rust builds per worktree, leftover worktrees, room on the drives, tests retried 3 times or more in 7 days) |
 | `vixtab doctor --headless` · `vixtab status --headless` | on a runner without VS Code (chosen automatically when none is installed): no extension or tab checks; checks the `claude` CLI or `VIXTAB_CLAUDE_BIN` wrapper (and the user it runs claude as), its login, the board and worktree folders, `git fetch`, the heavy cap; exit 0 only when all pass |
 | `vixtab init [--test "<command>"]` | create the private board and `vixtab.config.json` in `<home>`, with the lockfile's install command as `setup` and a `tests` step for the bun, vitest or cargo tests it finds (see [Incremental tests](#the-step-vixtab-init-writes)); nothing is committed in the project |
 | `vixtab board path` · `write <name> --file F` · `migrate [--dry-run] [--keep-on-main] [--force]` | the board's folder · add or replace an extra file (HANDOVER.md) · move a board made by 0.7.0 or older off `main` |
@@ -1478,7 +1544,7 @@ vixtab remote decline JOB-15 --reason "not now"     # or say you will not run it
 | `vixtab session import <file.jsonl[.gz]> --cwd <folder> --label <label> [--id <uuid>]` | a Claude Code transcript from another machine or account as a session of `<folder>` here, labeled `<label>`; prints `session=<uuid>` (open it with `vixtab tab open <uuid>`) |
 | `vixtab tabs [--json] [--load]` · `tabs clear` | every Claude tab of this machine by VS Code window: state and for how long, ticket status, model, renderer load (`--load`); the tabs VixTab opened that have closed |
 | `vixtab tab layout` · `even` · `join` · `open <session>` · `close <label>` · `windows` · `new-window` | low-level tab control, ticket windows |
-| `vixtab wait [--as <name>] <id>[:<pid>] …` | sleep until `done` / `returned` (the merge worker gave the ticket back) / `ready` / `ask` / `rebase` / `gone` / `exit` (a headless run ended) / `main-red` (a test is red on `main`) events (any session can use it) |
+| `vixtab wait [--as <name>] <id>[:<pid>] …` | sleep until `done` / `returned` (the merge worker gave the ticket back) / `ready` / `ask` / `rebase` / `gone` / `exit` (a headless run ended) / `main-red` (a test is red on `main`) / `no-room` (the merge worker waits for room on a drive) events (any session can use it) |
 | `vixtab orchestrator run --headless [--wait] [--events] [--model M] [--prompt T] [--prompt-file F]` · `stop` · `status` | one long-lived orchestrator session without VS Code: one `claude -p --resume` turn per event (stdin, `--wait`, `--events`), each answer as a JSON line, a hand-over when the context is large (see [Headless orchestrator](#headless-orchestrator)) |
 | `vixtab events [--since <seq>] [--follow] [--json]` | every ticket and session change as one JSON line, for other programs (see [Events for other programs](#events-for-other-programs)) |
 | `vixtab verify [--wait <commit>]` · `verify status [--json]` | the whole test suite on `main` without the cache, now, or until that commit is verified (exit 1: a test is red on it) · what is verified, what is red, what was learned (see [Verification of main](#verification-of-main)) |

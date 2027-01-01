@@ -15,6 +15,7 @@ import { Locks } from "../src/core/locks.ts";
 import { cpuOver } from "../src/core/resources.ts";
 import { readProgress } from "../src/core/progress.ts";
 import { native } from "../src/core/util.ts";
+import { printed } from "./printed.ts";
 import { LIMIT, until } from "./wait.ts";
 
 const root = mkdtempSync(join(tmpdir(), "vixtab-heavy-"));
@@ -335,7 +336,7 @@ process.exit(r.exitCode ?? 1);
       expect(show.out).toContain("· cpus ? · bun run e2e");
       expect(show.out).toMatch(/heavy-locked-1: proj-x · .* · cpus 8 · merge tests/);
       expect(heavySlotLines()[0]).toContain("· 32/8 CPUs held"); // in this process: 8 CPUs
-      const js = JSON.parse(vt(B, ["status", "--headless", "--offline", "--json"], { VIXTAB_MACHINE_CPUS: "44" }).out).heavy;
+      const js = printed(vt(B, ["status", "--headless", "--offline", "--json"], { VIXTAB_MACHINE_CPUS: "44" })).heavy;
       expect([js.cpus, js.cpusHeld]).toEqual([44, 32]);
       expect(js.slots.map((s: { cpus: number | null; cpusDeclared: boolean }) => [s.cpus, s.cpusDeclared])).toEqual([[20, true], [4, false], [null, false]]);
       expect(js.locked[0]).toMatchObject({ name: "heavy-locked-1", cpus: 8, cpusDeclared: true, command: "merge tests" });

@@ -3,14 +3,16 @@
 //    table), TEMPLATE.md, the ticket files and whatever the orchestrator keeps there (HANDOVER.md). Its history is the audit log.
 //  - legacy board: a <board> folder on <remote>/<branch>, published with the code (boards created by `vixtab init --push`).
 //    Read and written there as before, with a warning, until `vixtab board migrate` moves it into the private board.
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { type Row, boardReadme, parseRows, setRowStatus, setTicketStatus, ticketBodyTemplate } from "./board.ts";
 import { type Config, mainRef } from "./config.ts";
 import { commitOnMain, fetchMain, locksOf } from "./maingit.ts";
 import { freeIndex } from "./gitleft.ts";
 import { git, gitOk, refOk } from "./run.ts";
-import { fail, native, tidy } from "./util.ts";
+import { sweepTemps } from "./locks.ts";
+import { alive } from "./proc.ts";
+import { fail, native, orSay, replaceFile, saveTexts, tidy } from "./util.ts";
 
 export const boardDir = (c: Config) => `${c.home}/board`;
 
@@ -62,12 +64,16 @@ export function readBoardFile(c: Config, path: string): string | null {
     return null;
   }
 }
+/** A temporary file of saveTexts: it is there for a moment, or a command was killed in that moment. */
+const isTemp = (name: string) => /\.md\.\d+(-was)?\.tmp$/.test(name);
+/** The whole text of a file that saveTexts had to write in place: a command was killed in that moment, or could write neither the new text nor the old one. */
+const CUT_RE = /\.\d+\.new$/;
 export function boardFiles(c: Config): string[] {
   if (isLegacy(c)) {
     const r = git(c.repo, "ls-tree", "--name-only", `${mainRef(c)}:${c.board}`);
     return r.code === 0 ? r.out.split("\n").filter(Boolean) : [];
   }
-  return existsSync(boardDir(c)) ? readdirSync(boardDir(c)).filter((n) => n !== ".git") : [];
+  return existsSync(boardDir(c)) ? readdirSync(boardDir(c)).filter((n) => n !== ".git" && !isTemp(n)) : [];
 }
 const ticketName = (files: string[], id: string) => files.find((n) => (n.startsWith(`${id}-`) || n === `${id}.md`) && n.endsWith(".md")) ?? null;
 /** The name of a ticket's file on the board (T-001-slug.md), or null. */
@@ -130,8 +136,8 @@ function commitPaths(dir: string, message: string, paths: string[], known = fals
 
 /**
  * Edit board files and commit them, under the "board" lock. Same contract as commitOnMain, with paths relative to the board:
- * `edit` receives a reader and returns the new contents of the files it changes (path → text), or null to do nothing. The
- * private board is local (no fetch, no push, no retry); a legacy board goes through commitOnMain.
+ * `edit` receives a reader and returns the new contents of the files it changes (path → text), or null to do nothing. When they cannot
+ * be written or committed, they are as they were. The private board is local (no fetch, no push, no retry); a legacy board goes through commitOnMain.
  */
 export async function commitOnBoard(
   c: Config,
@@ -148,34 +154,81 @@ export async function commitOnBoard(
   try {
     if (!existsSync(join(dir, ".git"))) fail(`no board: ${native(dir)} is not a git repository (run: vixtab init)`, 2);
     await freeIndex(dir);
-    // Read from disk, not from HEAD: a session's Answer that done has not committed yet is kept.
-    const files = edit((p) => readBoardFile(c, p));
-    if (!files || !Object.keys(files).length) return null;
-    const known = Object.keys(files).every((p) => existsSync(join(dir, p)));
-    for (const [p, text] of Object.entries(files)) {
-      mkdirSync(dirname(join(dir, p)), { recursive: true });
-      writeFileSync(join(dir, p), text);
+    // While the lock is held: another command may need its own to take a change back.
+    const names = readdirSync(dir), cut = names.filter((n) => CUT_RE.test(n));
+    sweepTemps(dir, names.filter(isTemp));
+    // Said each time, until somebody has looked: what is committed now may be the half of a ticket.
+    if (cut.length) console.error(`Warning: a command was stopped while it wrote ${cut.map((n) => `${n.replace(CUT_RE, "")} (the whole text is in ${native(join(dir, n))})`).join(", ")}: put that text in its place, or delete it.`);
+    for (;;) {
+      // Read from disk, not from HEAD: a session's Answer that done has not committed yet is kept.
+      const seen: Record<string, string | null> = {};
+      const files = edit((p) => (seen[join(dir, p)] = readBoardFile(c, p)));
+      if (!files || !Object.keys(files).length) return null;
+      const known = Object.keys(files).every((p) => existsSync(join(dir, p)));
+      const texts = Object.fromEntries(Object.entries(files).map(([p, text]) => [join(dir, p), text]));
+      // With the commit or not at all: whoever asked for a change that fails takes back what belongs to it (a claim), and the board must not tell of it.
+      const done = saveTexts(texts, seen, () => {
+        try {
+          return commitPaths(dir, message, Object.keys(files), known);
+        } catch (e) {
+          const made = Object.entries(files).every(([p, text]) => {
+            const r = git(dir, "show", `HEAD:${p}`);
+            return r.code === 0 && r.out === text;
+          });
+          if (made) return refOk(dir, "HEAD"); // what follows the commit in git failed
+          git(dir, "reset", "-q", "--", ...Object.keys(files));
+          throw e;
+        }
+      });
+      if (done) return done.result;
+      // A session wrote into one of them just now, and keeps that too: the edit is made again, in what is there now.
     }
-    return commitPaths(dir, message, Object.keys(files), known);
   } finally {
     release();
   }
 }
 
-/** Create the private board: git init, README.md, TEMPLATE.md (+ `extra` files, which win), first commit. False when it exists. */
-export function createBoard(c: Config, extra: Record<string, string | Uint8Array> = {}, message = "vixtab: create the board"): boolean {
+/** Is there anything of this name? A link to a drive that is not there now is something, and not to be taken for nothing: null. */
+const there = (path: string): boolean | null => (lstatSync(path, { throwIfNoEntry: false }) ? existsSync(path) || null : false);
+
+/**
+ * Create the private board: git init, README.md, TEMPLATE.md (+ `extra` files, which win), first commit. False when it exists. It is made in a
+ * folder of its own beside it, which takes the board's name once it is whole: half a board would pass for one. In a folder that lost its .git (a copy
+ * put back without it), it is made in there, and the README.md stays: it holds the table. When it fails, only what was made here goes again: under
+ * the "board" lock, so that is never what another command makes at the same time.
+ */
+export async function createBoard(c: Config, extra: Record<string, string | Uint8Array> = {}, message = "vixtab: create the board"): Promise<boolean> {
   const dir = boardDir(c);
-  if (existsSync(join(dir, ".git"))) return false;
-  mkdirSync(dir, { recursive: true });
-  gitOk(dir, "init", "-q");
-  gitOk(dir, "config", "core.autocrlf", "false");
-  const files = { "README.md": boardReadme(c), "TEMPLATE.md": ticketBodyTemplate(), ...extra };
-  for (const [p, data] of Object.entries(files)) {
-    mkdirSync(dirname(join(dir, p)), { recursive: true });
-    writeFileSync(join(dir, p), data);
+  if (there(join(dir, ".git"))) return false;
+  const release = await locksOf(c).take("board", Infinity, message.slice(0, 80));
+  try {
+    const own = there(dir) === false, at = own ? `${dir}.${process.pid}.tmp` : dir, made = own ? at : join(dir, ".git");
+    for (const p of [dir, join(dir, ".git")]) if (there(p) === null) fail(`${native(p)} is a link to something that is not there now (a drive that is not connected?): nothing was made`);
+    if (there(join(dir, ".git"))) return false; // made while this one waited
+    sweepHalfBoards(c.home);
+    const files = Object.fromEntries(Object.entries({ "README.md": boardReadme(c), "TEMPLATE.md": ticketBodyTemplate(), ...extra }).filter(([p]) => p in extra || !existsSync(join(at, p))));
+    try {
+      saveTexts(Object.fromEntries(Object.entries(files).map(([p, data]) => [join(at, p), data])), {}, () => {
+        gitOk(at, "init", "-q");
+        gitOk(at, "config", "core.autocrlf", "false");
+        commitPaths(at, message, ["README.md", "TEMPLATE.md", ...Object.keys(extra)]);
+      });
+      if (own) orSay(`cannot give the new board its name, ${native(dir)} (nothing was made: run the same command again)`, () => replaceFile(at, dir));
+    } catch (e) {
+      tidy(made, { recursive: true });
+      throw e;
+    }
+    return true;
+  } finally {
+    release();
   }
-  commitPaths(dir, message, Object.keys(files));
-  return true;
+}
+/** What is left of a board that createBoard was killed in the middle of; one with this process's own pid is an earlier one's. */
+function sweepHalfBoards(home: string): void {
+  for (const n of existsSync(home) ? readdirSync(home) : []) {
+    const pid = Number(/^board\.(\d+)\.tmp$/.exec(n)?.[1]);
+    if (pid && (pid === process.pid || !alive(pid))) tidy(join(home, n), { recursive: true });
+  }
 }
 
 // ── Legacy boards: the ticket file inside a worktree, status cells written there after the rebase ─────────────────────────
@@ -190,18 +243,19 @@ export function ticketFileIn(c: Config, W: string, id: string): string | null {
 /** Write DOING/DONE… into README + ticket inside worktree W; returns repo-relative paths to stage. */
 export function writeStatusIn(c: Config, W: string, id: string, cell: string, ticketLine: string): string[] {
   const readme = join(W, c.board, "README.md");
-  const changed: string[] = [];
+  const changed: string[] = [], texts: Record<string, string> = {};
   if (existsSync(readme)) {
     const next = setRowStatus(c, readFileSync(readme, "utf8"), id, cell);
     if (next !== null) {
-      writeFileSync(readme, next);
+      texts[readme] = next;
       changed.push(`${c.board}/README.md`);
     } else console.log(`  (no row for ${id} in ${c.board}/README.md — skipped)`);
   }
   const t = ticketFileIn(c, W, id);
   if (t) {
-    writeFileSync(t, setTicketStatus(readFileSync(t, "utf8"), ticketLine));
+    texts[t] = setTicketStatus(readFileSync(t, "utf8"), ticketLine);
     changed.push(`${c.board}/${t.split(/[\\/]/).pop()}`);
   }
+  saveTexts(texts);
   return changed;
 }

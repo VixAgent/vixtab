@@ -13,7 +13,8 @@ const line = (o: object) => JSON.stringify(o) + "\n";
 
 // The fake: "? for shortcuts" when it is ready; /rename writes the title, /exit ends it. The folder it runs in says the rest: where its transcripts are
 // (`store`), and in `plan`, 1 word for each of its runs, when the message lines come: soon (1 s after the title, as the real one's), end (while it
-// ends), never. Every run is a line of `runs`.
+// ends), never. Or when the CLI is gone before VixTab has sent the last key: gone (in the middle of /rename), left (as soon + in the middle of /exit).
+// Every run is a line of `runs`.
 const FAKE = `import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 const here = process.cwd(), id = process.argv[process.argv.indexOf("--session-id") + 1], file = join(readFileSync(join(here, "store"), "utf8"), id + ".jsonl");
@@ -27,6 +28,7 @@ await Bun.sleep(2500); // a start takes longer than what follows it, as the real
 let typed = "";
 process.stdin.on("data", (d) => {
   typed += d;
+  if (how === "gone" || (how === "left" && typed.endsWith("/exit"))) process.exit(7);
   for (let i; (i = typed.indexOf("\\r")) >= 0; typed = typed.slice(i + 1)) {
     const cmd = typed.slice(0, i);
     if (cmd.startsWith("/rename ")) {
@@ -34,7 +36,7 @@ process.stdin.on("data", (d) => {
       writeFileSync(join(file.slice(0, -6), "custom-title.json"), JSON.stringify({ customTitle: cmd.slice(8), by: "user" }));
       put({ type: "custom-title", customTitle: cmd.slice(8) });
       put({ type: "agent-name", agentName: cmd.slice(8) });
-      if (how === "soon") setTimeout(lines, 1000);
+      if (how === "soon" || how === "left") setTimeout(lines, 1000);
     } else if (cmd === "/exit") {
       if (how === "end") lines();
       process.exit(0);
@@ -63,7 +65,7 @@ async function make(plan: string) {
   writeFileSync(join(cwd, "plan"), plan);
   writeFileSync(join(cwd, "store"), store);
   const r = await createLabeledSession("TS-T-001", cwd, false, { vscodeTrusted: true }).then((id) => ({ id, error: null }), (error: unknown) => ({ id: null, error }));
-  return { ...r, cwd, runs: readFileSync(join(cwd, "runs"), "utf8").trim().split("\n"), left: readdirSync(store) };
+  return { ...r, cwd, runs: readFileSync(join(cwd, "runs"), "utf8").trim().split("\n"), left: existsSync(store) ? readdirSync(store) : [] };
 }
 
 describe("a session made for a tab", () => {
@@ -86,6 +88,20 @@ describe("a session made for a tab", () => {
     expect(r.runs).toHaveLength(2);
     expect(r.id).toBe(r.runs[1]);
     expect(r.left.sort()).toEqual([r.id!, `${r.id}.jsonl`]);
+  }, LIMIT);
+
+  test.concurrent("is good when its CLI has ended before it was sent the last key", async () => {
+    const r = await make("left");
+    expect([r.error, r.runs]).toEqual([null, [r.id!]]);
+    expect(resumable(transcriptPath(r.cwd, r.id!))).toBe(true);
+  }, LIMIT);
+
+  test.concurrent("a CLI that is gone before it has the title: the error says so, with its exit code", async () => {
+    const r = await make("gone");
+    expect(r.error).toBeInstanceOf(VixError);
+    const e = r.error as VixError;
+    expect([e.code, e.message]).toEqual([3, expect.stringContaining("Claude CLI exited early (code 7)")]);
+    expect([r.runs.length, r.left]).toEqual([1, []]);
   }, LIMIT);
 
   test.concurrent("is not handed over when the second one has none either: the error says what the transcript holds", async () => {

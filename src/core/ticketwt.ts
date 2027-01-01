@@ -1,11 +1,11 @@
 // A ticket's worktree: the files git ignores in it, what still runs inside it, and its removal with its folder and branch.
-import { appendFileSync, existsSync, lstatSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, branchOf } from "./config.ts";
 import { unlockHalfMade } from "./gitleft.ts";
 import { printProcesses, processesInside, stopPids } from "./proc.ts";
 import { deleteTree, stayedWarning } from "./rmtree.ts";
-import { checkoutOf, git, gitDirs, gitOk } from "./run.ts";
+import { checkoutOf, git, gitOk } from "./run.ts";
 import { IS_WIN, isInside, native, sameFolder, sleep } from "./util.ts";
 
 /** Is W a worktree of this repository as git knows it (its own top level, the repository's git folder)? Not a folder half deleted. */
@@ -53,12 +53,6 @@ export function ignoredInTheWay(W: string, to: string, head = ""): string[] {
       break;
     }
   return [...out].sort();
-}
-
-export function excludeLocally(W: string, name: string): void {
-  const ex = join(gitDirs(W).common, "info", "exclude");
-  const cur = existsSync(ex) ? readFileSync(ex, "utf8") : "";
-  if (!cur.split(/\r?\n/).includes(name)) appendFileSync(ex, (cur && !cur.endsWith("\n") ? "\n" : "") + name + "\n");
 }
 
 export async function stopInside(W: string, listOnly = false, quiet = false): Promise<boolean> {

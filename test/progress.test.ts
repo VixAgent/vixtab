@@ -14,6 +14,7 @@ import {
   progressFraction, progressLine, readProgress, readStepHistory, remainingMs,
 } from "../src/core/progress.ts";
 import { gitWith } from "./git.ts";
+import { NoRoomError, lackOf, writeLack } from "../src/core/room.ts";
 import { WAIT } from "./temp.ts";
 import { LIMIT, until } from "./wait.ts";
 
@@ -275,6 +276,12 @@ describe("the VS Code extension's status bar", () => {
     writeFileSync(join(dir, "T-004.json"), JSON.stringify({ v: 1, id: "T-004" }));
     expect(ext.readReturned().map((o: any) => [o.id, o.home, o.project])).toEqual([["T-002", c.home, c.repo]]);
     expect(ext.returnedText(ext.readReturned()[0])).toBe("VixTab: T-002 came back from the merge — Tests failed (exit 1): test/c.test.ts — NOT pushed to main.");
+    // A full drive that the merge worker waits for.
+    expect(ext.readNoRoom()).toEqual([]);
+    writeLack(c, lackOf(new NoRoomError({ drive: "D:", at: "/", low: 1, began: 9e9, batch: 9e9, left: 312 * 1024 ** 2, size: 1e12 }), null, ["T-001", "T-002"], []));
+    expect(ext.readNoRoom()).toEqual([]); // nothing of it is handed over any more
+    writeFileSync(join(c.home, "handover", "T-002.json"), "{}");
+    expect(ext.readNoRoom().map((l: any) => [l.home, l.project, ext.noRoomText(l)])).toEqual([[c.home, c.repo, "VixTab: no room on D: (312M free) — the merge of T-001, T-002 waits, and goes on by itself with 624M free"]]);
   });
 
   test("its fraction is the CLI's: progressFraction / partFraction on records and parts (time, counts, past the estimate, none, a place in line, ended parts)", () => {

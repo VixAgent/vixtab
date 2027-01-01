@@ -12,6 +12,7 @@ import { Locks } from "../src/core/locks.ts";
 import { progressLine, projectProgress } from "../src/core/progress.ts";
 import { writeAtomic } from "../src/core/util.ts";
 import { type Out, cli, e2e } from "./e2e.ts";
+import { printed } from "./printed.ts";
 import { WAIT } from "./temp.ts";
 import { LIMIT, until as waitFor } from "./wait.ts";
 
@@ -219,7 +220,7 @@ export function handRepo(prefix: string, set: Record<string, string> = {}, share
       /** The branches of the remote. */
       refs: async () => (await git(origin, "for-each-ref", "--format=%(refname:short)", "refs/heads")).trim().split("\n"),
       events: (type: string) => readEvents(H).filter((e) => e.type === type) as Record<string, any>[],
-      status: async () => Object.fromEntries(JSON.parse((await vt(P, "ticket", "list", "--json")).out).map((t: any) => [t.id, t.status.replace(/ \(.*/, "")])) as Record<string, string>,
+      status: async () => Object.fromEntries(printed(await vt(P, "ticket", "list", "--json")).map((t: any) => [t.id, t.status.replace(/ \(.*/, "")])) as Record<string, string>,
       log: workerSaid,
     };
   }

@@ -21,6 +21,7 @@ import { configNow, requireConfig, waitsForConfig } from "./confignow.ts";
 import { fmtDuration } from "./format.ts";
 import { type Owner, gone } from "./locks.ts";
 import { locksOf } from "./maingit.ts";
+import { lackLine, lackNow } from "./room.ts";
 import { type KnownRun, type RedUnit, type SameRun, idOf, runKey, unitsOfRun } from "./redrun.ts";
 import { OBJECT_ID, git, gitBytes, gitOk, headBranch, refAt, refOk, refsBelow } from "./run.ts";
 import { selfArgv } from "./self.ts";
@@ -55,7 +56,7 @@ export type HandOver = {
   before?: string | null;
 };
 
-export type ReturnReason = "conflict" | "tests-failed" | "timeout" | "out-of-memory" | "error";
+export type ReturnReason = "conflict" | "tests-failed" | "timeout" | "out-of-memory" | "no-room" | "error";
 export type Outcome = { v: 1; id: string; head: string; at: string } & (
   /**
    * start..end: its commits as they are on main; said: what its tests said of themselves, last the timings; note: what is left to do in its worktree; log: the output of a
@@ -307,6 +308,8 @@ export const workerLives = (c: Config) => !!workerOf(c);
 export const workerPid = (c: Config) => workerOf(c)?.pid ?? null;
 /** Something waits for a worker: a hand-over, or a push whose end nobody has seen. */
 export const workWaits = (c: Home) => !!readPush(c) || pending(c).length > 0;
+/** What the merges wait for (lackNow), while anything is handed over: a worker that was stopped has left that. */
+export const lackHere = (c: Home) => (workWaits(c) ? lackNow(c) : null);
 
 /** A returned ticket for people: "T-003 returned 5m ago (tests-failed): Tests failed …". */
 export const returnedLine = (o: Returned, now = Date.now()) => `${o.id} returned ${fmtDuration(now - Date.parse(o.at))} ago (${o.reason}): ${o.message.split("\n")[0]}`;
@@ -321,6 +324,8 @@ export function handoverLines(c: Config, now = Date.now()): string[] {
   else if (waits && not) out.push(`merge worker: none runs, ${waitsForConfig(not)}`);
   else if (waits) out.push("merge worker: none runs (any vixtab ticket merge, ticket hand-over, ticket list, wait or status starts one)");
   if (hs.length) out.push(`handed over: ${hs.map((h) => `${h.id} (${fmtDuration(now - h.since)}${h.waiter ? ", its ticket merge waits" : ""})`).join(", ")}`);
+  const lack = lackHere(c);
+  if (lack) out.push(lackLine(lack));
   // Said also while nothing waits when somebody can do something about it.
   for (const v of inTheWay(c, hs.map((h) => h.how.command))) if (v.fix || hs.length > 1) out.push(`${v.of && `${v.of}: `}${v.state === "own" ? "merged one at a time, each tested in its own worktree: " : ""}${v.why}${v.fix && ` — ${v.fix}`}`);
   return [...out, ...back.map((o) => returnedLine(o, now))];

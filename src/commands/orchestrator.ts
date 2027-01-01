@@ -46,7 +46,7 @@ export const HELP = `vixtab orchestrator — one long-lived orchestrator session
           --wait           vixtab wait's events (done, ready, ask, rebase, exit) of every ticket of the board that is not
                            done, checked every --every S seconds (default 30; --no-rebase: no fetch, no rebase events);
                            --wait=T-001,T-002: those tickets only
-          --events         new lines of vixtab events of these types: ask, done, failed, exit, released, main-red (default),
+          --events         new lines of vixtab events of these types: ask, done, failed, exit, released, main-red, no-room (default),
                            --events=<type>,… or --events=all; from the end of the log (--since <seq>: after that seq)
         Each turn prints one JSON line on stdout:
           {"seq":3,"event":"split job 42","answer":"<the final text>","kind":"event","source":"stdin",
@@ -72,7 +72,7 @@ export const HELP = `vixtab orchestrator — one long-lived orchestrator session
 --name: default "orchestrator"; the label of its sessions is <prefix>-<name> (VE-orchestrator).`;
 
 /** The types of vixtab events that are turns by default (--events). */
-export const DEFAULT_EVENT_TYPES: EventType[] = ["ask", "done", "failed", "exit", "released", "main-red"];
+export const DEFAULT_EVENT_TYPES: EventType[] = ["ask", "done", "failed", "exit", "released", "main-red", "no-room"];
 export const DEFAULT_HANDOVER_TOKENS = 120_000;
 const KEEP_TURNS = 50;
 const POLL_MS = 250;

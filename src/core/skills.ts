@@ -3,15 +3,15 @@
 //   project          : <repo>/.claude/skills of each repository the user orchestrates, kept out of git through
 //                      .git/info/exclude unless the team commits them; sessions of other projects never see them.
 // VixTab 0.3.1 was project-only; 0.4.0 made the scope a choice. Removal only touches files that carry the marker.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import ORCHESTRATE from "../../skills/vixtab-orchestrate/SKILL.md" with { type: "text" };
 import TICKET from "../../skills/vixtab-ticket/SKILL.md" with { type: "text" };
 import { skillsDir } from "./claude.ts";
+import { excludeFromGit } from "./exclude.ts";
 import { cliVersion, installedCli, isThisProgram, runInstalled } from "./installed.ts";
 import { readPrefs, savePrefs } from "./prefs.ts";
-import { git } from "./run.ts";
-import { fail, native } from "./util.ts";
+import { fail, native, saveTexts } from "./util.ts";
 import { VERSION } from "../version.ts";
 
 export const SKILLS: Record<string, string> = { "vixtab-orchestrate": ORCHESTRATE, "vixtab-ticket": TICKET };
@@ -68,8 +68,7 @@ export function installSkills(dir: string, force = false): string[] {
   return skillsStatus(dir).map((s) => {
     if (s.state === "ok") return `skill ${s.name}: up to date (${native(s.file)})`;
     if (s.state === "edited" && !force) return `skill ${s.name}: kept your edited copy (--force replaces it)`;
-    mkdirSync(join(dir, s.name), { recursive: true });
-    writeFileSync(s.file, stamped(s.name));
+    saveTexts({ [s.file]: stamped(s.name) });
     return `skill ${s.name}: installed ${native(s.file)}`;
   });
 }
@@ -114,19 +113,6 @@ export function removeSkills(dir: string): string[] {
   return out;
 }
 
-/** Keep the project skills out of git (info/exclude is shared by every worktree of the repository). */
-export function excludeSkillsFromGit(repo: string): void {
-  const common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").out.trim();
-  if (!common) return;
-  const ex = join(common, "info", "exclude");
-  const cur = existsSync(ex) ? readFileSync(ex, "utf8") : "";
-  const lines = cur.split(/\r?\n/);
-  const want = Object.keys(SKILLS).map((n) => `/.claude/skills/${n}/`).filter((l) => !lines.includes(l));
-  if (!want.length) return;
-  mkdirSync(join(common, "info"), { recursive: true });
-  appendFileSync(ex, (cur && !cur.endsWith("\n") ? "\n" : "") + want.join("\n") + "\n");
-}
-
 /** Make sure the sessions of `repo` can use the skills, following the scope (global copies, or this repository's). */
 export function ensureSkillsFor(repo: string): string[] {
   return currentScope() === "global" ? installGlobalSkills() : installProjectSkills(repo);
@@ -135,7 +121,7 @@ export function ensureSkillsFor(repo: string): string[] {
 /** Install the skills for one repository, kept out of git unless `commit`. */
 export function installProjectSkills(repo: string, o: { force?: boolean; commit?: boolean } = {}): string[] {
   const notes = installFor({ repo, ...o });
-  if (!o.commit) excludeSkillsFromGit(repo);
+  if (!o.commit) excludeFromGit(repo, ...Object.keys(SKILLS).map((n) => `/.claude/skills/${n}/`));
   else notes.push(`commit them for your team: git add .claude/skills/${Object.keys(SKILLS).join(" .claude/skills/")}`);
   return notes;
 }
